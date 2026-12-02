@@ -1,0 +1,49 @@
+cls,part,n,scorer,auroc,tpr_at_fpr5
+DoS Hulk,all,10000,softmax,0.7603,0.116
+DoS Hulk,shared,2098,softmax,0.7886,0.1739
+DoS Hulk,distinct,7902,softmax,0.7528,0.1006
+DoS Hulk,all,10000,maxlogit,0.6865,0.0436
+DoS Hulk,shared,2098,maxlogit,0.7815,0.0882
+DoS Hulk,distinct,7902,maxlogit,0.6612,0.0318
+DoS Hulk,all,10000,energy,0.6865,0.0424
+DoS Hulk,shared,2098,energy,0.7816,0.0882
+DoS Hulk,distinct,7902,energy,0.6612,0.0302
+DoS Hulk,all,10000,mahalanobis,0.5519,0.006
+DoS Hulk,shared,2098,mahalanobis,0.5493,0.0062
+DoS Hulk,distinct,7902,mahalanobis,0.5526,0.0059
+DoS Hulk,all,10000,knn,0.708,0.0661
+DoS Hulk,shared,2098,knn,0.556,0.1092
+DoS Hulk,distinct,7902,knn,0.7484,0.0547
+DoS Hulk,all,9500,ORACLE,0.9426,0.4369
+DoS Hulk,shared,1996,ORACLE,0.951,0.5666
+DoS Hulk,distinct,7504,ORACLE,0.9403,0.4025
+Bot,all,2543,softmax,0.6206,0.5254
+Bot,distinct,2542,softmax,0.6205,0.5252
+Bot,all,2543,maxlogit,0.6597,0.5081
+Bot,distinct,2542,maxlogit,0.6595,0.5079
+Bot,all,2543,energy,0.6553,0.247
+Bot,distinct,2542,energy,0.6552,0.2467
+Bot,all,2543,mahalanobis,0.91,0.339
+Bot,distinct,2542,mahalanobis,0.9101,0.3391
+Bot,all,2543,knn,0.8757,0.5785
+Bot,distinct,2542,knn,0.876,0.5787
+Bot,all,2043,ORACLE,0.9948,0.9956
+Bot,distinct,2042,ORACLE,0.9949,0.9961
+DoS slowloris,all,10000,softmax,0.7857,0.2128
+DoS slowloris,shared,3499,softmax,0.8533,0.451
+DoS slowloris,distinct,6501,softmax,0.7492,0.0846
+DoS slowloris,all,10000,maxlogit,0.7459,0.167
+DoS slowloris,shared,3499,maxlogit,0.9123,0.4476
+DoS slowloris,distinct,6501,maxlogit,0.6563,0.016
+DoS slowloris,all,10000,energy,0.7459,0.167
+DoS slowloris,shared,3499,energy,0.9124,0.4481
+DoS slowloris,distinct,6501,energy,0.6564,0.0157
+DoS slowloris,all,10000,mahalanobis,0.5722,0.003
+DoS slowloris,shared,3499,mahalanobis,0.6259,0.0006
+DoS slowloris,distinct,6501,mahalanobis,0.5434,0.0043
+DoS slowloris,all,10000,knn,0.7106,0.175
+DoS slowloris,shared,3499,knn,0.651,0.4538
+DoS slowloris,distinct,6501,knn,0.7426,0.0249
+DoS slowloris,all,9500,ORACLE,0.9609,0.6172
+DoS slowloris,shared,3322,ORACLE,0.9961,0.9849
+DoS slowloris,distinct,6178,ORACLE,0.9419,0.4194

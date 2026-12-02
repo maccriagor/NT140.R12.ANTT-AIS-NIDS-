@@ -1,0 +1,25 @@
+cls,part,n,scorer,rule,k,W,cap,auroc,tpr_at_fpr5,flag_rate,known_fu,collected,buffer_size,attack_share,attack_share_buf,purity,windows_triggered,trigger_episodes,spurious_windows
+DoS Hulk,all,10000,softmax,run4,6,30,320,0.7603,0.1161,0.1106,0.0473,4,4,0.0007,0.0007,1.0,0,0,0
+DoS Hulk,shared,2098,softmax,run4,6,30,320,0.7886,0.1745,0.1692,0.0473,,,,,,,,
+DoS Hulk,distinct,7902,softmax,run4,6,30,320,0.7528,0.1006,0.095,0.0473,,,,,,,,
+DoS Hulk,all,10000,knn,run4,6,30,320,0.5504,0.0373,0.0373,0.0433,0,0,0.0,0.0,0.0,0,0,0
+DoS Hulk,shared,2098,knn,run4,6,30,320,0.3715,0.081,0.081,0.0433,,,,,,,,
+DoS Hulk,distinct,7902,knn,run4,6,30,320,0.5978,0.0257,0.0257,0.0433,,,,,,,,
+DoS Hulk,all,10000,hybrid,run4,6,30,320,0.5454,0.0532,0.0532,0.0468,0,0,0.0,0.0,0.0,0,0,0
+DoS Hulk,shared,2098,hybrid,run4,6,30,320,0.4565,0.0877,0.0877,0.0468,,,,,,,,
+DoS Hulk,distinct,7902,hybrid,run4,6,30,320,0.569,0.044,0.044,0.0468,,,,,,,,
+Bot,all,2543,softmax,run4,6,30,320,0.6201,0.5254,0.5242,0.0473,284,284,0.1862,0.1862,1.0,0,0,0
+Bot,distinct,2542,softmax,run4,6,30,320,0.62,0.5252,0.524,0.0473,,,,,,,,
+Bot,all,2543,knn,run4,6,30,320,0.7492,0.5706,0.5706,0.0433,356,320,0.2334,0.2098,1.0,0,0,0
+Bot,distinct,2542,knn,run4,6,30,320,0.7495,0.5708,0.5708,0.0433,,,,,,,,
+Bot,all,2543,hybrid,run4,6,30,320,0.7393,0.5674,0.5674,0.0468,342,320,0.2243,0.2098,1.0,0,0,0
+Bot,distinct,2542,hybrid,run4,6,30,320,0.7392,0.5673,0.5673,0.0468,,,,,,,,
+DoS slowloris,all,10000,softmax,run4,6,30,320,0.7857,0.2128,0.2078,0.0473,54,54,0.009,0.009,1.0,0,0,0
+DoS slowloris,shared,3499,softmax,run4,6,30,320,0.8534,0.451,0.451,0.0473,,,,,,,,
+DoS slowloris,distinct,6501,softmax,run4,6,30,320,0.7492,0.0846,0.0769,0.0473,,,,,,,,
+DoS slowloris,all,10000,knn,run4,6,30,320,0.5657,0.17,0.17,0.0433,25,25,0.0042,0.0042,1.0,0,0,0
+DoS slowloris,shared,3499,knn,run4,6,30,320,0.5105,0.4467,0.4467,0.0433,,,,,,,,
+DoS slowloris,distinct,6501,knn,run4,6,30,320,0.5954,0.0211,0.0211,0.0433,,,,,,,,
+DoS slowloris,all,10000,hybrid,run4,6,30,320,0.5691,0.1792,0.1792,0.0468,25,25,0.0042,0.0042,1.0,0,0,0
+DoS slowloris,shared,3499,hybrid,run4,6,30,320,0.5775,0.4478,0.4478,0.0468,,,,,,,,
+DoS slowloris,distinct,6501,hybrid,run4,6,30,320,0.5646,0.0346,0.0346,0.0468,,,,,,,,

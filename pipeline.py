@@ -28,16 +28,19 @@ Decisions taken here (also documented in results.md):
 import argparse
 import copy
 import json
+import hashlib
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field,is_dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from sklearn.metrics import f1_score
 
-from preprocess import print_dedup_stats, resolve_payload_conflicts
+from preprocess import print_dedup_stats, resolve_payload_conflicts, resolve_payload_conflicts_known_only, _canonical_payload_key
 import skeleton as sk
 
 Split = Tuple[np.ndarray, np.ndarray]           # (X uint8 (n,1500), y int64 (n,))
@@ -52,6 +55,13 @@ BENIGN_NAME = "BENIGN"
 def n_outputs(model: nn.Module) -> int:
     return model.head.out_features
 
+def canon_keys(X):
+    X = np.ascontiguousarray(X)
+    return [_canonical_payload_key(r.tobytes()) for r in X]
+
+def row_hashes(X):
+    X = np.ascontiguousarray(X)
+    return np.array([hashlib.md5(r.tobytes()).hexdigest() for r in X])
 
 def _as_uint8_batch(x) -> torch.Tensor:
     """Accept one packet (1500,) or a batch (n,1500), numpy or torch, always uint8 0..255.
@@ -152,10 +162,107 @@ def unknown_detection_report(model, t, X_known_test, y_known_test, unknown_sets:
         rep["conf_gap"] = float(conf_k.mean() - all_u.mean())
     return rep
 
+# ----------------------------------------------------------------------------
+# Testing function
+# ----------------------------------------------------------------------------
+
+
+
 
 # ----------------------------------------------------------------------------
 # 3a. Week 4: continuous stream rule
 # ----------------------------------------------------------------------------
+
+from collections import deque
+from dataclasses import dataclass, field
+
+
+class WindowCollector:
+    """k-of-W density rule. Whenever the last `window` packets contain >= `min_flags` flagged packets,
+    every flagged packet in that window that has not been collected yet is emitted (flagged only,
+    never the unflagged ones in between). Items are stream indices.
+
+    Windows start only once full (start_full=True), so the first window ends at index window-1.
+    Emission order is stream order: a new window can only add indices after the previous trigger."""
+
+    def __init__(self, window: int = 30, min_flags: int = 6, start_full: bool = True):
+        assert 1 <= min_flags <= window
+        self.window, self.min_flags, self.start_full = window, min_flags, start_full
+        self._win: deque = deque(maxlen=window)      # (index, is_flagged)
+        self._collected: set = set()
+        self.trigger_ends: list = []                 # stream index at which each triggered window ends
+        self.trigger_episodes: int = 0               # maximal runs of consecutive triggered windows
+        self._prev_triggered = False
+
+    @property
+    def windows_triggered(self) -> int:
+        return len(self.trigger_ends)
+
+    def push(self, idx: int, is_flagged: bool) -> list:
+        """Feed one packet. Returns the newly collected indices (possibly empty)."""
+        self._win.append((idx, bool(is_flagged)))
+        if self.start_full and len(self._win) < self.window:
+            return []
+        if sum(f for _, f in self._win) < self.min_flags:
+            self._prev_triggered = False
+            return []
+        self.trigger_ends.append(idx)
+        if not self._prev_triggered:
+            self.trigger_episodes += 1
+        self._prev_triggered = True
+        new = [i for i, f in self._win if f and i not in self._collected]
+        self._collected.update(new)
+        return new
+
+
+def collect_from_flags(flags, window: int = 30, min_flags: int = 6):
+    """Pure function of a boolean flag vector. Returns (collected indices in stream order, collector)."""
+    col = WindowCollector(window, min_flags)
+    out: list = []
+    for i, f in enumerate(flags):
+        out.extend(col.push(i, bool(f)))
+    return out, col
+
+
+def collect_unknown_window(model, X_stream, t, window=30, min_flags=6, temperature=1.0):
+    """Counterpart of collect_unknown_runs: detect, then apply the window rule."""
+    _, _, flags = detect_unknown(model, X_stream, t, temperature=temperature)
+    collected, col = collect_from_flags(flags, window, min_flags)
+    return collected, flags, col
+
+
+@dataclass
+class CollectionReport:
+    rule: str
+    windows_triggered: int
+    trigger_episodes: int
+    spurious_windows: int          # triggered windows containing no true unknown packet
+    raw_eligible: int              # flagged packets collected, before the cap
+    buffer_size: int               # after the cap
+    buffer_purity: float           # fraction of buffer with the target unknown label
+    attack_share_raw: float        # true unknown packets in raw_eligible / all true unknown packets
+    attack_share_buffer: float
+    extra: dict = field(default_factory=dict)
+
+
+def window_collection_report(collected, col, is_att, cap=320, rule=None) -> CollectionReport:
+    is_att = np.asarray(is_att, bool)
+    buf = list(collected)[:cap] 
+    trig = getattr(col, "trigger_ends", [])                      # stream order, same as StreamCollector today
+    n_att = max(int(is_att.sum()), 1)
+    spurious = sum(1 for e in trig if not is_att[max(0, e - col.window + 1): e + 1].any())
+    return CollectionReport(
+        rule=rule or f"window{col.min_flags}of{col.window}",
+        windows_triggered=len(trig),
+        trigger_episodes=getattr(col, "trigger_episodes", 0),
+        spurious_windows=spurious,
+        raw_eligible=len(collected),
+        buffer_size=len(buf),
+        buffer_purity=float(is_att[buf].mean()) if buf else 0.0,
+        attack_share_raw=float(is_att[list(collected)].sum()) / n_att if len(collected) else 0.0,
+        attack_share_buffer=float(is_att[buf].sum()) / n_att if buf else 0.0,
+    )
+
 class StreamCollector:
     """Buffers consecutive unknown packets. The counter resets whenever a packet is NOT unknown:
     a run shorter than `min_len` is discarded as bad data, a run of >= `min_len` is emitted whole.
@@ -558,6 +665,8 @@ class EpisodeLog:
     heldout_after_unknown_rate: float = float("nan")
     heldout_routed_rate: float = 0.0
     notes: List[str] = field(default_factory=list)
+    collection: dict = field(default_factory=dict)
+    new_label: Optional[int] = None
 
 
 def learn_candidate(model, memory: MemoryModule, X_new: np.ndarray, class_names: List[str], cfg: UpdateConfig,
@@ -565,6 +674,7 @@ def learn_candidate(model, memory: MemoryModule, X_new: np.ndarray, class_names:
     """Update + gate + commit for an already collected candidate class. Returns (model, gate result, accepted)."""
     new_label = n_outputs(model)
     X_tr, vd_new = memory.split_new_class(X_new, new_label)
+    print(f"  split: train {len(X_tr)} | val {len(vd_new[0])} (of {len(X_new)} collected)")
     model_u = incremental_update(model, X_tr, memory.ild1, new_label, cfg, seed=memory.seed)
     res = gate(model, model_u, memory.vd1, vd_new, min_support=gate_min_support, drop_mode=drop_mode)
     print_gate(res, class_names + [name])
@@ -574,31 +684,78 @@ def learn_candidate(model, memory: MemoryModule, X_new: np.ndarray, class_names:
         return model_u, res, True
     return model, res, False         # discard theta_u and the collected samples
 
+def episode_row(log: EpisodeLog, new_label: Optional[int] = None, **ctx) -> dict:
+    """ctx: seed, scorer, rule, k, W, cap, source ('pseudo' | 'real'), coverage.
+    new_label: len(class_names) captured in run_episode BEFORE learn_candidate (the new class's index)."""
+    row = dict(ctx, name=log.name, true_attack=log.true_attack, n_stream=log.n_stream,
+               n_flagged=log.n_flagged, n_collected=log.n_collected,
+               heldout_before=log.heldout_before_unknown_rate,
+               heldout_after=log.heldout_after_unknown_rate,
+               heldout_routed=log.heldout_routed_rate)
+    row.update({f"col_{k}": v for k, v in log.collection.items() if k != "extra"})
+    g = log.gate
+    if g is not None:
+        row.update(
+            gate_accept=g.accept,
+            gate_reason=g.reason,
+            gate_new_class_acc=g.new_class_acc,            # measured on the buffer's own validation slice
+            gate_max_forgetting=g.max_forgetting,
+            gate_worst_class=g.worst_class,
+            gate_avg_old=g.avg_old, gate_avg_new=g.avg_new,
+            gate_avg_drop=g.avg_drop, gate_old_only_drop=g.old_only_drop,
+            gate_n_ignored=len(g.ignored),                  # old classes skipped for low support
+            gate_new_support=g.support.get(new_label) if new_label is not None else None,
+        )
+    row["notes"] = "; ".join(log.notes)
+    return row
 
 def run_episode(model, memory: MemoryModule, X_stream: np.ndarray, t: float, class_names: List[str],
                 cfg: UpdateConfig, min_run: int = 4, true_names: Optional[np.ndarray] = None,
                 gate_min_support: int = 20, temperature: float = 1.0, drop_mode: str = "all",
-                true_attack: str = ""):
+                true_attack: str = "",
+                collect_rule: str = "run4", window: int = 30, min_flags: int = 6,
+                cap: int = 320, min_collected: int = 8):
     """class_names is extended in place when an update is accepted."""
     name = f"Unknown-{sum(n.startswith('Unknown-') for n in class_names) + 1}"
-    runs, flags, col = collect_unknown_runs(model, X_stream, t, min_run, temperature=temperature)
-    idx = np.array([i for r in runs for i in r], dtype=np.int64)
-    log = EpisodeLog(name, true_attack, len(X_stream), int(flags.sum()), col.kept_runs,
-                     col.discarded_runs, col.discarded_packets, len(idx))
-    print(f"[{name}] stream {len(X_stream)} | flagged {log.n_flagged} | runs kept {col.kept_runs}, "
-          f"discarded {col.discarded_runs} ({col.discarded_packets} pkts) | collected {len(idx)}")
-    if true_names is not None and len(idx):
-        vals, counts = np.unique(true_names[idx], return_counts=True)
-        log.purity = float(counts.max() / counts.sum())
-        print(f"  purity {log.purity:.3f} (majority: {vals[counts.argmax()]})")
-    if len(idx) < 2 * min_run:
+
+    if collect_rule == "window":
+        collected, flags, col = collect_unknown_window(model, X_stream, t, window, min_flags,
+                                                       temperature=temperature)
+        idx_raw = np.array(collected, dtype=np.int64)
+        kept, disc_runs, disc_pkts = col.trigger_episodes, 0, 0      # see note 3
+    else:
+        runs, flags, col = collect_unknown_runs(model, X_stream, t, min_run, temperature=temperature)
+        idx_raw = np.array([i for r in runs for i in r], dtype=np.int64)
+        kept, disc_runs, disc_pkts = col.kept_runs, col.discarded_runs, col.discarded_packets
+
+    idx = idx_raw[:cap]                                  # stream order; see note 1
+    log = EpisodeLog(name, true_attack, len(X_stream), int(flags.sum()), kept,
+                     disc_runs, disc_pkts, len(idx))
+
+    if true_names is not None:
+        is_att = (np.asarray(true_names) == true_attack)
+        rep = window_collection_report(idx_raw, col, is_att, cap=cap, rule=collect_rule)
+        log.collection = asdict(rep)                     # logged BEFORE update and gate
+        print(f"[{name}] rule={rep.rule} stream {len(X_stream)} | flagged {log.n_flagged} | "
+              f"windows {rep.windows_triggered} (episodes {rep.trigger_episodes}, spurious {rep.spurious_windows}) | "
+              f"raw {rep.raw_eligible} -> buffer {rep.buffer_size} | "
+              f"purity(target) {rep.buffer_purity:.3f} | attack share {rep.attack_share_raw:.3f}")
+        vals, counts = np.unique(true_names[idx], return_counts=True) if len(idx) else ([], [])
+        if len(idx):
+            log.purity = float(counts.max() / counts.sum())          # old majority-class purity, kept for continuity
+    else:
+        print(f"[{name}] stream {len(X_stream)} | flagged {log.n_flagged} | raw {len(idx_raw)} -> buffer {len(idx)}")
+
+    if len(idx) < min_collected:                         # fixed at 8 (= 2*4) for both rules
         log.notes.append("too few collected packets, nothing learned")
         print("  too few collected packets, nothing learned")
         return model, log
+    new_label = len(class_names)
     model, log.gate, log.accepted = learn_candidate(
         model, memory, X_stream[idx], class_names, cfg, name,
         gate_min_support=gate_min_support, drop_mode=drop_mode
     )
+    log.new_label = new_label if log.accepted else None
     return model, log
 
 
@@ -617,6 +774,8 @@ def benign_negative_test(model, memory: MemoryModule, X_benign: np.ndarray, clas
 # Entry point
 # ----------------------------------------------------------------------------
 def main():
+
+    global detect_unknown
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="mlp")
     ap.add_argument("--weights", default=None, help="checkpoint to load; default <out>/weights/<model>_seed<seed>[_dedup].pt")
@@ -627,7 +786,14 @@ def main():
     ap.add_argument("--min-run", type=int, default=4)
     ap.add_argument("--stream-frac", type=float, default=0.60, help="share of each unknown class used as stream")
     ap.add_argument("--benign-block", type=int, default=300, help="BENIGN rows before and after each attack block")
-    ap.add_argument("--dedup", action="store_true", help="C1 offline strict-majority payload conflict cleaning")
+    ap.add_argument("--scorer", choices=["softmax", "knn", "kmeans"], default="softmax")
+    ap.add_argument("--knn-k", type=int, default=5)
+    ap.add_argument("--n-centroids", type=int, default=8)
+    dedup_group = ap.add_mutually_exclusive_group()
+    dedup_group.add_argument("--dedup", action="store_true", help="C1 offline strict-majority payload conflict cleaning")
+    dedup_group.add_argument("--dedup-known", action="store_true", help="C1 offline strict-majority payload conflict cleaning (known classes only)")
+    ap.add_argument("--independent-episodes", action="store_true",
+                help="each unknown class starts from the original model/memory (clean ablation)")
     ap.add_argument("--vd-min", type=int, default=30, help="minimum VD1 rows per class")
     ap.add_argument("--gate-min-support", type=int, default=30, help="minimum VD1 support for a class to decide gate")
     ap.add_argument("--drop-mode", choices=["all", "old"], default="all",
@@ -638,14 +804,26 @@ def main():
     ap.add_argument("--no-log", action="store_true", help="do not append to results.md")
     ap.add_argument("--who", default="unknown")
     ap.add_argument("--smoke", action="store_true")
+
+    ap.add_argument("--collect-rule", choices=["run4", "window"], default="run4")
+    ap.add_argument("--k", type=int, default=6)
+    ap.add_argument("--W", type=int, default=30)
+    ap.add_argument("--cap", type=int, default=320)
     args = ap.parse_args()
 
     out = sk.SMOKE_DIR if args.smoke else "."
     os.makedirs(out, exist_ok=True)
     sk.set_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    suffix = "_dedup" if args.dedup else ""
-
+    if args.dedup:
+        suffix = "_dedup"
+    elif args.dedup_known:
+        suffix = "_kdedup"
+    else:
+        suffix = ""
+    
+    rule_tag = f"run{args.min_run}" if args.collect_rule == "run4" else f"win{args.k}of{args.W}"
+    ep_rows = []
     # ---- data (same path as skeleton.py, plus optional C1 dedup) ----
     X, labels = sk.load_sample()
     if args.smoke:
@@ -654,6 +832,10 @@ def main():
     if args.dedup:
         X, labels, dedup_stats = resolve_payload_conflicts(X, labels)
         print_dedup_stats(dedup_stats)
+    elif args.dedup_known:
+        X, labels, dedup_stats = resolve_payload_conflicts_known_only(X, labels, sk.UNKNOWN_KEYS)
+        print_dedup_stats(dedup_stats)
+        assert (labels == "DoS Hulk").sum() == 10000, "unknown rows were modified"
     (Xk, lk), (Xu, lu) = sk.split_known_unknown(X, labels)
     label_map = sk.build_label_map(lk, os.path.join(out, sk.LABEL_MAP_PATH))
     class_names = sk.class_names(label_map)
@@ -664,7 +846,9 @@ def main():
     except RuntimeError:
         sp = sk.load_or_make_splits(yk, lk, args.seed, sp_path, reuse=False)
     tr, va, te = sp["train"], sp["val"], sp["test"]
-
+    hk = row_hashes(Xk)                       # hash of every known row, post-cleaning
+    train_hashes = set(hk[tr])                # payloads the model trained on
+    seen = np.array([h in train_hashes for h in hk[te]])   # True = payload seen in train
     # ---- closed-set model ----
     tag = f"{args.model}_seed{args.seed}{suffix}"
     ckpt = args.weights or os.path.join(out, sk.WEIGHTS_DIR, f"{tag}.pt")
@@ -706,11 +890,79 @@ def main():
     rep = unknown_detection_report(model, t, Xk[te], yk[te], unknown_sets, class_names, temperature=temperature)
     print("week 3:", json.dumps(rep, indent=2))
 
+
+    hu = row_hashes(Xu)
+    known_all    = set(hk)           # cleaned known rows, all splits
+    known_train  = set(hk[tr])       # training split only
+    shared_all   = np.array([h in known_all   for h in hu])
+    shared_train = np.array([h in known_train for h in hu])
+
+    kk = canon_keys(Xk)
+    ku = canon_keys(Xu)
+    known_keys = set(kk)
+    shared_key = np.array([k in known_keys for k in ku])
+    lu_arr = np.asarray(lu)
+    print("shared by C1 key:", {c: int((shared_key & (lu_arr == c)).sum()) for c in sorted(set(lu_arr))})
+    rows = []
+
+    for cov in (0.80, 0.90, 0.95, 0.99):
+        t_c = calibrate_threshold(model, Xk[va], cov, temperature=temperature)
+        conf_u, pred_u, flag_u = detect_unknown(model, Xu, t_c, temperature=temperature)
+        print(f"\ncoverage {cov}  t={t_c:.4f}")
+        for cls in sorted(set(lu_arr)):
+            allc = lu_arr == cls
+            print(f"  {cls}: all n={allc.sum()} flag={flag_u[allc].mean():.4f}")
+            for grp, m in [("shared", shared_all), ("distinct", ~shared_all),
+                           ("shared(train only)", shared_train),("shared(C1 key)", shared_key), ("distinct(C1 key)", ~shared_key)]:
+                sel = allc & m
+                rate = flag_u[sel].mean() if sel.any() else float("nan")
+                rows.append(dict(seed=args.seed, coverage=cov, cls=cls, group=grp, n=int(sel.sum()), flag=rate))
+                print(f"    {grp:20s} n={sel.sum():5d}  flag={rate:.3f}")
+
+    pd.DataFrame(rows).to_csv(f"fix0_flag_split_seed{args.seed}.csv", index=False)
+    # routing at coverage args.coverage: which known class do unknown rows get predicted as?
+    conf_u, pred_u, flag_u = detect_unknown(model, Xu, t, temperature=temperature)
+    for cls in sorted(set(lu_arr)):
+        for grp, m in [("shared", shared_all), ("distinct", ~shared_all)]:
+            sel = (lu_arr == cls) & m
+            if not sel.any():
+                continue
+            dist = np.bincount(pred_u[sel], minlength=len(class_names)) / sel.sum()
+            top = np.argsort(-dist)[:4]
+            print(cls, grp, sel.sum(), [(class_names[i], round(float(dist[i]), 3)) for i in top])
+ #Testing function
+
+    test_loader = sk.make_loader(Xk[te], yk[te], shuffle=False)
+
+    p = sk.predict(model, test_loader)
+    assert (p.y_true == yk[te]).all(), "test loader order does not match te"
+
+    hk = row_hashes(Xk)
+    train_hashes = set(hk[tr])
+    seen = np.array([h in train_hashes for h in hk[te]])
+
+    n_cls = len(class_names)
+    for name, m in [("seen in train", seen), ("never seen in train", ~seen)]:
+        if m.sum() == 0:
+            print(name, "-> no rows"); continue
+        yt, yp = p.y_true[m], p.y_pred[m]
+        present = np.unique(yt)
+        print(f"{name}: n={m.sum()} acc={(yt == yp).mean():.4f} "
+              f"macro-F1={f1_score(yt, yp, labels=present, average='macro', zero_division=0):.4f}")
+        print("  support per class:", dict(zip(class_names, np.bincount(yt, minlength=n_cls))))
+
+    print(f"overall: acc={(p.y_true == p.y_pred).mean():.4f} "
+          f"macro-F1={f1_score(p.y_true, p.y_pred, average='macro', zero_division=0):.4f}")
+
+
     # ---- week 4/5: memory, episodes, gate ----
     memory = MemoryModule.build((Xk[tr], yk[tr]), (Xk[va], yk[va]), vd_min_per_class=args.vd_min, seed=args.seed)
     print("memory:", memory.summary())
     benign_te = te[yk[te] == label_map[BENIGN_NAME]]
     cfg = UpdateConfig(wa_gamma=args.wa_gamma, new_class_cap=args.new_class_cap)
+    if args.cap > cfg.new_class_cap:
+        print(f"WARNING: --cap {args.cap} > new_class_cap {cfg.new_class_cap}; step 4 will still subsample")
+    model0, memory0, names0 = copy.deepcopy(model), copy.deepcopy(memory), list(class_names)
     logs: List[EpisodeLog] = []
     stage_accuracies: List[Dict[str, float]] = []
 
@@ -723,18 +975,21 @@ def main():
     })
 
     for name, Xc in unknown_sets.items():
+        if args.independent_episodes:
+          model, memory, class_names = copy.deepcopy(model0), copy.deepcopy(memory0), list(names0)
         n_stream = int(round(args.stream_frac * len(Xc)))
         X_attack, X_hold = Xc[:n_stream], Xc[n_stream:]            # keep file order: attacks arrive contiguously
         b1, b2 = (rng.choice(benign_te, size=min(args.benign_block, len(benign_te)), replace=False) for _ in range(2))
         X_stream = np.concatenate([Xk[b1], X_attack, Xk[b2]])
         truth = np.array([BENIGN_NAME] * len(b1) + [name] * len(X_attack) + [BENIGN_NAME] * len(b2))
-
+        new_label = len(class_names) 
         _, _, before = detect_unknown(model, X_hold, t, temperature=temperature)
         model, log = run_episode(
-            model, memory, X_stream, t, class_names, cfg, args.min_run, truth,
-            gate_min_support=args.gate_min_support, temperature=temperature,
-            drop_mode=args.drop_mode, true_attack=name
-        )
+        model, memory, X_stream, t, class_names, cfg, args.min_run, truth,
+        gate_min_support=args.gate_min_support, temperature=temperature,
+        drop_mode=args.drop_mode, true_attack=name,
+        collect_rule=args.collect_rule, window=args.W, min_flags=args.k, cap=args.cap,
+    )
         conf, pred, after_unknown = detect_unknown(model, X_hold, t, temperature=temperature)
         log.heldout_before_unknown_rate = float(before.mean()) if len(before) else float("nan")
         log.heldout_after_unknown_rate = float(after_unknown.mean()) if len(after_unknown) else float("nan")
@@ -743,7 +998,9 @@ def main():
               f"after {log.heldout_after_unknown_rate:.3f}, "
               f"routed to {log.name if log.accepted else '-'} {log.heldout_routed_rate:.3f}")
         logs.append(log)
-
+        ep_rows.append(episode_row(log, new_label=new_label, seed=args.seed, rule=args.collect_rule,
+                               k=args.k, W=args.W, cap=args.cap, coverage=args.coverage,
+                               independent=args.independent_episodes, source="real"))
         cur_acc = per_class_accuracy(model, memory.vd1)
         stage_accuracies.append({
             "stage": f"After {name} ({log.name if log.accepted else 'rejected'})",
@@ -751,8 +1008,13 @@ def main():
             "avg_acc": float(np.mean(list(cur_acc.values()))),
             "per_class": {class_names[c]: v for c, v in cur_acc.items()},
         })
-
+    mode_tag = "indep" if args.independent_episodes else "seq"
+    pd.DataFrame(ep_rows).to_csv(f"episodes_seed{args.seed}_{rule_tag}_cap{args.cap}_{mode_tag}{suffix}.csv", index=False)
     # random BENIGN test rows (preferably ones not used in the last stream) posing as a new attack
+    if args.independent_episodes:
+        neg_model, neg_memory, neg_names = model0, copy.deepcopy(memory0), list(names0)
+    else:
+        neg_model, neg_memory, neg_names = model, memory, class_names
     rest = np.setdiff1d(benign_te, np.concatenate([b1, b2]))
     pool = rest if len(rest) >= 2 * args.min_run else benign_te
     fake = rng.choice(pool, size=min(1000, len(pool)), replace=False)
@@ -781,28 +1043,56 @@ def main():
             json.dump(dump_data, f, indent=2)
         print(f"saved experiment dump to {args.dump}")
 
+    if args.scorer != "softmax":
+        import scorers
+        fs = scorers.FeatureScorer(args.scorer, k=args.knn_k, n_centroids=args.n_centroids,
+                                   centroid_overrides={label_map["BENIGN"]: 32},
+                                   coverage=args.coverage)
+        fs.fit(model, Xk[tr], yk[tr], Xk[va])
+        detect_unknown = scorers.make_detect_unknown(fs)
+    def _col_str(l):
+        c = l.collection
+        if not c:
+            return ""
+        return (f"buf {c['raw_eligible']}->{c['buffer_size']}, bufpur {c['buffer_purity']:.2f}, "
+                f"share {c['attack_share_raw']:.2f}, windows {c['windows_triggered']}"
+                f"/{c['trigger_episodes']}, spur {c['spurious_windows']}")
+
+    ep_parts = []
+    for l in logs:
+        if l.gate:
+            worst_n = class_names[l.gate.worst_class] if l.gate.worst_class is not None else "none"
+            ep_parts.append(
+                f"{l.true_attack}->{l.name if l.accepted else 'rejected'} "
+                f"({_col_str(l)}, purity {l.purity:.3f}, maxFR {l.gate.max_forgetting:.3f} on {worst_n}, "
+                f"drop {l.gate.avg_drop:.3f}, oldDrop {l.gate.old_only_drop:.3f}, "
+                f"holdout unk {l.heldout_before_unknown_rate:.3f}->{l.heldout_after_unknown_rate:.3f}, "
+                f"routed {l.heldout_routed_rate:.3f})"
+            )
+        else:
+            ep_parts.append(f"{l.true_attack}: no update ({_col_str(l)})")
     if not args.smoke and not args.no_log:
         ep_parts = []
         for l in logs:
-            if l.gate:
-                worst_n = class_names[l.gate.worst_class] if l.gate.worst_class is not None else "none"
-                ep_parts.append(
-                    f"{l.true_attack}->{l.name if l.accepted else 'rejected'} "
-                    f"(purity {l.purity:.3f}, maxFR {l.gate.max_forgetting:.3f} on {worst_n}, "
-                    f"drop {l.gate.avg_drop:.3f}, oldDrop {l.gate.old_only_drop:.3f}, "
-                    f"holdout unk {l.heldout_before_unknown_rate:.3f}->{l.heldout_after_unknown_rate:.3f}, "
-                    f"routed {l.heldout_routed_rate:.3f})"
-                )
-            else:
-                ep_parts.append(f"{l.true_attack}: no update")
-        neg_worst = class_names[neg.worst_class] if neg.worst_class is not None else "none"
+          if l.gate:
+            worst_n = class_names[l.gate.worst_class] if l.gate.worst_class is not None else "none"
+            ep_parts.append(
+                f"{l.true_attack}->{l.name if l.accepted else 'rejected'} "
+                f"({_col_str(l)}, purity {l.purity:.3f}, maxFR {l.gate.max_forgetting:.3f} on {worst_n}, "
+                f"drop {l.gate.avg_drop:.3f}, oldDrop {l.gate.old_only_drop:.3f}, "
+                f"holdout unk {l.heldout_before_unknown_rate:.3f}->{l.heldout_after_unknown_rate:.3f}, "
+                f"routed {l.heldout_routed_rate:.3f})"
+            )
+          else:
+            ep_parts.append(f"{l.true_attack}: no update ({_col_str(l)})")
+        neg_worst = neg_names[neg.worst_class] if neg.worst_class is not None else "none"
         neg_str = (f"benign negative {'ACCEPT' if neg.accept else 'REJECT'} "
                    f"(maxFR {neg.max_forgetting:.3f} on {neg_worst}, drop {neg.avg_drop:.3f}, oldDrop {neg.old_only_drop:.3f})")
         sk.log_result(
             args.who,
             f"[W3-W6] pipeline {args.model}{suffix}, dedup={args.dedup}, seed={args.seed}, vd_min={args.vd_min}, "
             f"gate_min_support={args.gate_min_support}, drop_mode={args.drop_mode}, T={temperature:.3f}, "
-            f"t={t:.4f} (cov {args.coverage}), min_run {args.min_run}, {cfg}",
+            f"rule {rule_tag}, cap {args.cap}, independent={args.independent_episodes}",
             "; ".join(ep_parts + [neg_str])
         )
 

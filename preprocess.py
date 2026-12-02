@@ -43,6 +43,7 @@ def resolve_payload_conflicts(X: np.ndarray, labels: np.ndarray) -> Tuple[np.nda
     """Drop rows whose canonical 1,500-byte payload key appears under another label with >= count.
     Within-class duplicates of the strict-majority label are kept.
     Returns (X_kept, labels_kept, stats_dict) where stats_dict[label] = (before_count, after_count)."""
+    
     if len(X) != len(labels):
         raise ValueError(f"X ({len(X)}) and labels ({len(labels)}) must have the same length")
 
@@ -66,6 +67,20 @@ def resolve_payload_conflicts(X: np.ndarray, labels: np.ndarray) -> Tuple[np.nda
     }
     return X_contig[keep], labels[keep], stats
 
+UNKNOWN_KEYS = ["hulk", "slowloris", "bot"]  
+
+def resolve_payload_conflicts_known_only(X, labels, unknown_classes):
+    """C1 on known-class rows only. Unknown-class rows pass through untouched,
+    and their labels are never used in the vote."""
+    labels = np.asarray(labels)
+    is_unk = np.array([any(k in str(l).lower() for k in UNKNOWN_KEYS) for l in labels])
+    assert is_unk.sum() > 0, "unknown_keys matched no rows"
+
+    Xk, lk, stats = resolve_payload_conflicts(X[~is_unk], labels[~is_unk])
+
+    X_out = np.concatenate([Xk, X[is_unk]])
+    labels_out = np.concatenate([lk, labels[is_unk]])
+    return X_out, labels_out, stats
 
 def print_dedup_stats(stats: Dict[str, Tuple[int, int]]) -> None:
     before_total = sum(b for b, _ in stats.values())

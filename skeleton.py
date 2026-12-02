@@ -1,5 +1,5 @@
 """
-Shared skeleton for the AIS-NIDS prototype (weeks 1-2).
+Shareclassification_report skeleton for the AIS-NIDS prototype (weeks 1-2).
 
 Run:  python skeleton.py --model mlp
       python skeleton.py --model cnn1d
