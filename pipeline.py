@@ -47,7 +47,9 @@ Split = Tuple[np.ndarray, np.ndarray]           # (X uint8 (n,1500), y int64 (n,
 
 UNKNOWN_ORDER = ["hulk", "bot", "slowloris"]    # episode order from plan section 8
 BENIGN_NAME = "BENIGN"
-
+_SCORER_TYPES = ("softmax", "knn", "kmeans", "hybrid")
+_ACTIVE_SCORER_TYPE = "softmax"
+_FITTED_SCORERS: Dict[str, object] = {}
 
 # ----------------------------------------------------------------------------
 # helpers
@@ -119,14 +121,41 @@ def train_epochs(model: nn.Module, X: np.ndarray, y: np.ndarray, epochs: int, lr
     return [sk.train_one_epoch(model, loader, opt, loss_fn) for _ in range(epochs)]
 
 
+def set_active_scorer(scorer_type: str = "softmax", scorer=None) -> None:
+    """Choose the detector used by detect_unknown when scorer_type is not passed explicitly.
+    "softmax" needs no object; "knn"/"kmeans" need a fitted scorers.FeatureScorer, "hybrid" a fitted scorers.HybridScorer."""
+    global _ACTIVE_SCORER_TYPE
+    if scorer_type not in _SCORER_TYPES:
+        raise ValueError(f"scorer_type must be one of {_SCORER_TYPES}, got '{scorer_type}'")
+    if scorer_type != "softmax":
+        if scorer is None:
+            raise ValueError(f"scorer_type '{scorer_type}' needs a fitted scorer object")
+        _FITTED_SCORERS[scorer_type] = scorer
+    _ACTIVE_SCORER_TYPE = scorer_type
+
+
+def detect_unknown(model: nn.Module, x, t: float, temperature: float = 1.0, scorer_type: Optional[str] = None):
+    """Flag packets that look unknown. Returns (conf, pred, is_unknown) as numpy arrays; `pred` is still the closest known class.
+    scorer_type None -> the active scorer (default "softmax": flag when max softmax confidence < t, the original behaviour).
+    knn / kmeans / hybrid ignore t and temperature: their thresholds live inside the fitted scorer."""
+    st = _ACTIVE_SCORER_TYPE if scorer_type is None else scorer_type
+    if st == "softmax":
+        conf, pred = predict_conf(model, x, temperature=temperature)
+        return conf, pred, conf < t
+    sc = _FITTED_SCORERS.get(st)
+    if sc is None:
+        raise RuntimeError(f"scorer_type '{st}' requested but no fitted scorer is registered; call set_active_scorer first")
+    if len(sc.thr) != n_outputs(model):
+        raise RuntimeError(f"'{st}' scorer was fitted for {len(sc.thr)} classes but the model has {n_outputs(model)} outputs: "
+                           "its statistics must be refreshed after an accepted update (Week 6 step 2)")
+    import scorers                                   # lazy: scorers imports this module
+    if st == "hybrid":
+        return scorers.make_detect_unknown_hybrid(sc)(model, x, t, temperature)
+    return scorers.make_detect_unknown(sc)(model, x, t, temperature)
+
 # ----------------------------------------------------------------------------
 # 2. Week 3: unknown detector (softmax threshold)
 # ----------------------------------------------------------------------------
-def detect_unknown(model: nn.Module, x, t: float, temperature: float = 1.0):
-    """Flag packets whose max softmax confidence is below t.
-    Returns (conf, pred, is_unknown) as numpy arrays; `pred` is still the closest known class."""
-    conf, pred = predict_conf(model, x, temperature=temperature)
-    return conf, pred, conf < t
 
 
 def calibrate_threshold(model: nn.Module, X_val_known: np.ndarray, coverage: float = 0.95,
@@ -786,7 +815,7 @@ def main():
     ap.add_argument("--min-run", type=int, default=4)
     ap.add_argument("--stream-frac", type=float, default=0.60, help="share of each unknown class used as stream")
     ap.add_argument("--benign-block", type=int, default=300, help="BENIGN rows before and after each attack block")
-    ap.add_argument("--scorer", choices=["softmax", "knn", "kmeans"], default="softmax")
+    ap.add_argument("--scorer", choices=["softmax", "knn", "kmeans", "hybrid"], default="softmax")
     ap.add_argument("--knn-k", type=int, default=5)
     ap.add_argument("--n-centroids", type=int, default=8)
     dedup_group = ap.add_mutually_exclusive_group()
@@ -974,6 +1003,22 @@ def main():
         "per_class": {class_names[c]: v for c, v in init_acc.items()},
     })
 
+        # ---- week 6 step 1: detector used by the episode loop (the week 3 report and sweep above stay softmax) ----
+    if args.scorer != "softmax":
+        import scorers
+        if temperature != 1.0:
+            print(f"WARNING: --temp-scale fitted T={temperature:.4f}, but the '{args.scorer}' scorer ignores temperature")
+        if args.scorer == "hybrid":
+            sc = scorers.HybridScorer(target_fu=1 - args.coverage, k=args.knn_k)      # seed left at its default, as in real_unknown_eval.py
+        else:
+            sc = scorers.FeatureScorer(args.scorer, k=args.knn_k, n_centroids=args.n_centroids,
+                                       centroid_overrides={label_map[BENIGN_NAME]: 32}, coverage=args.coverage)
+        sc.fit(model, Xk[tr], yk[tr], Xk[va])
+        set_active_scorer(args.scorer, sc)
+        if args.scorer == "hybrid":
+            print(f"hybrid alpha={sc.alpha:.4f} softmax t={sc.t_soft:.4f}")
+        print(f"episode detector: {args.scorer}")
+
     for name, Xc in unknown_sets.items():
         if args.independent_episodes:
           model, memory, class_names = copy.deepcopy(model0), copy.deepcopy(memory0), list(names0)
@@ -1043,13 +1088,6 @@ def main():
             json.dump(dump_data, f, indent=2)
         print(f"saved experiment dump to {args.dump}")
 
-    if args.scorer != "softmax":
-        import scorers
-        fs = scorers.FeatureScorer(args.scorer, k=args.knn_k, n_centroids=args.n_centroids,
-                                   centroid_overrides={label_map["BENIGN"]: 32},
-                                   coverage=args.coverage)
-        fs.fit(model, Xk[tr], yk[tr], Xk[va])
-        detect_unknown = scorers.make_detect_unknown(fs)
     def _col_str(l):
         c = l.collection
         if not c:
