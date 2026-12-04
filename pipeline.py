@@ -22,8 +22,9 @@ Decisions taken here (also documented in results.md):
   - All runs >= min_run that come out of one episode are merged into one candidate class. Benign runs that
     were falsely flagged can therefore contaminate it; the purity number in the log measures that.
   - Gate: ACCEPT iff max per-class forgetting < 10 points AND average-accuracy drop <= 5 points
-    (Algorithm 1 line 22 read as "drop of at most 5 points"). Both total drop (including the new class)
-    and old-class-only drop are reported (--drop-mode chooses which one enforces the gate).
+    (Algorithm 1 line 22 read as "drop of at most 5 points"). In strict gate mode (default),
+    old-class average drop <= 5 points and the new class independently requires >= 50% accuracy;
+    candidate streams with fewer than `min_samples` (default 100) collected packets are blocked early.
 """
 import argparse
 import copy
@@ -236,17 +237,20 @@ class MemoryModule:
     ild_min_per_class: int = 30
     vd_min_per_class: int = 30
     seed: int = sk.SEED
+    vd_new_frac: float = 0.20
+    vd_new_min: int = 50
 
     @classmethod
     def build(cls, train: Split, vd_source: Split, ild_frac: float = 0.05, vd_frac: float = 0.10,
-              ild_min_per_class: int = 30, vd_min_per_class: int = 30, seed: int = sk.SEED) -> "MemoryModule":
+              ild_min_per_class: int = 30, vd_min_per_class: int = 30, seed: int = sk.SEED,
+              vd_new_frac: float = 0.20, vd_new_min: int = 50) -> "MemoryModule":
         """ILD1 = max(ild_frac, ild_min_per_class) of every known class from the training split.
         VD1  = max(vd_frac, vd_min_per_class) of every known class from `vd_source` (validation split)."""
         rng = np.random.default_rng(seed)
         ti = per_class_sample(train[1], ild_frac, rng, min_per_class=ild_min_per_class)
         vi = per_class_sample(vd_source[1], vd_frac, rng, min_per_class=vd_min_per_class)
         return cls(train[0][ti].copy(), train[1][ti].copy(), vd_source[0][vi].copy(), vd_source[1][vi].copy(),
-                   ild_frac, vd_frac, ild_min_per_class, vd_min_per_class, seed)
+                   ild_frac, vd_frac, ild_min_per_class, vd_min_per_class, seed, vd_new_frac, vd_new_min)
 
     @property
     def ild1(self) -> Split:
@@ -256,12 +260,15 @@ class MemoryModule:
     def vd1(self) -> Split:
         return self.vd1_X, self.vd1_y
 
-    def split_new_class(self, X_new: np.ndarray, new_label: int) -> Tuple[np.ndarray, Split]:
-        """Hold out max(vd_frac, vd_min_per_class) of a collected stream (capped at half the stream) as VD1 rows."""
+    def split_new_class(self, X_new: np.ndarray, new_label: int,
+                        vd_frac: Optional[float] = None, vd_min: Optional[int] = None) -> Tuple[np.ndarray, Split]:
+        """Hold out max(vd_new_frac, vd_new_min) of a collected stream (capped at half the stream) as VD1 rows."""
+        eff_frac = self.vd_new_frac if vd_frac is None else vd_frac
+        eff_min = self.vd_new_min if vd_min is None else vd_min
         rng = np.random.default_rng(self.seed + new_label)
         perm = rng.permutation(len(X_new))
         if len(X_new) >= 2:
-            target = max(self.vd_min_per_class, int(round(self.vd_frac * len(X_new))))
+            target = max(eff_min, int(round(eff_frac * len(X_new))))
             n_vd = max(1, min(len(X_new) // 2, target))
         else:
             n_vd = 0
@@ -462,40 +469,57 @@ class GateResult:
     support: Dict[int, int] = field(default_factory=dict)
     ignored: List[int] = field(default_factory=list)
     reason: str = ""
+    gate_mode: str = "strict"
+    min_new_acc: float = 0.50
 
 
 def gate(model_old: nn.Module, model_new: nn.Module, vd1: Split, vd_new: Optional[Split] = None,
          max_forgetting: float = 0.10, max_avg_drop: float = 0.05, min_support: int = 20,
-         drop_mode: str = "all") -> GateResult:
+         drop_mode: str = "all", gate_mode: str = "strict", min_new_acc: float = 0.50) -> GateResult:
     """ACCEPT iff max per-class forgetting (over classes with >= min_support VD1 rows) < max_forgetting
     AND avg-accuracy drop <= max_avg_drop.
-    `drop_mode`: 'all' includes the new class in avg_new (paper definition); 'old' computes drop over old classes only."""
-    fr = evaluate_forgetting(model_old, model_new, vd1)
-    support = {int(c): int((vd1[1] == c).sum()) for c in np.unique(vd1[1])}
+    `gate_mode`: 'strict' evaluates old classes independently (old_only_drop <= max_avg_drop) and requires
+    new_class_acc >= min_new_acc (default 0.50); 'standard' (or 'legacy') checks combined drop only.
+    `drop_mode`: used in 'standard' mode ('all' includes the new class in avg_new; 'old' uses old classes only)."""
+    if gate_mode not in ("strict", "standard", "legacy"):
+        raise ValueError(f"unsupported gate_mode '{gate_mode}'; expected 'strict' or 'standard'")
+
+    old_outputs = n_outputs(model_old)
+    if vd_new is None and len(vd1[1]) and np.any(vd1[1] >= old_outputs):
+        old_mask = vd1[1] < old_outputs
+        new_mask = ~old_mask
+        vd_old = (vd1[0][old_mask], vd1[1][old_mask])
+        vd_new = (vd1[0][new_mask], vd1[1][new_mask])
+    else:
+        vd_old = vd1
+
+    fr = evaluate_forgetting(model_old, model_new, vd_old)
+    support = {int(c): int((vd_old[1] == c).sum()) for c in np.unique(vd_old[1])}
     eligible = {c: f for c, f in fr.items() if support.get(c, 0) >= min_support}
     ignored = sorted(set(fr) - set(eligible))
 
-    acc_old_map = per_class_accuracy(model_old, vd1)
-    acc_new_old_map = per_class_accuracy(model_new, vd1)
+    acc_old_map = per_class_accuracy(model_old, vd_old)
+    acc_new_old_map = per_class_accuracy(model_new, vd_old)
     if eligible:
         avg_old = float(np.mean([acc_old_map[c] for c in eligible]))
         old_only_new = float(np.mean([acc_new_old_map[c] for c in eligible]))
         elig_new_vals = [acc_new_old_map[c] for c in eligible]
     else:
-        vd_all = vd1 if vd_new is None else (np.concatenate([vd1[0], vd_new[0]]), np.concatenate([vd1[1], vd_new[1]]))
-        avg_old = evaluate_avg_accuracy(model_old, vd1)
-        old_only_new = evaluate_avg_accuracy(model_new, vd1)
-        elig_new_vals = [evaluate_avg_accuracy(model_new, vd_all)]
+        vd_all = vd_old if vd_new is None else (np.concatenate([vd_old[0], vd_new[0]]), np.concatenate([vd_old[1], vd_new[1]]))
+        avg_old = evaluate_avg_accuracy(model_old, vd_old) if len(vd_old[1]) else 0.0
+        old_only_new = evaluate_avg_accuracy(model_new, vd_old) if len(vd_old[1]) else 0.0
+        elig_new_vals = [evaluate_avg_accuracy(model_new, vd_all)] if len(vd_all[1]) else []
 
     new_acc = None
     acc_new_full = dict(acc_new_old_map)
     if vd_new is not None and len(vd_new[1]):
         new_c = int(vd_new[1][0])
+        support[new_c] = int((vd_new[1] == new_c).sum())
         new_acc = per_class_accuracy(model_new, vd_new).get(new_c)
         if new_acc is not None:
             acc_new_full[new_c] = new_acc
-        if eligible and new_acc is not None and len(vd_new[1]) >= min_support:
-            elig_new_vals.append(new_acc)
+            if eligible and (gate_mode == "strict" or len(vd_new[1]) >= min_support):
+                elig_new_vals.append(new_acc)
     avg_new = float(np.mean(elig_new_vals)) if elig_new_vals else 0.0
 
     if not eligible:
@@ -505,32 +529,55 @@ def gate(model_old: nn.Module, model_new: nn.Module, vd1: Split, vd_new: Optiona
         max_fr = eligible[worst]
     drop = avg_old - avg_new
     old_only_drop = avg_old - old_only_new
-    eff_drop = old_only_drop if drop_mode == "old" else drop
 
     ok_fr = max_fr < max_forgetting
-    ok_drop = eff_drop <= max_avg_drop
-    accept = bool(ok_fr and ok_drop)
-    reasons = []
-    if not ok_fr:
-        reasons.append(f"maxFR {max_fr:.3f} >= {max_forgetting:.2f}")
-    if not ok_drop:
-        reasons.append(f"drop({drop_mode}) {eff_drop:.3f} > {max_avg_drop:.2f}")
-    reason = "pass (both maxFR and drop within thresholds)" if accept else "reject: " + ", ".join(reasons)
+    if gate_mode == "strict":
+        ok_drop = old_only_drop <= max_avg_drop
+        expect_new = (vd_new is not None) or (n_outputs(model_new) > old_outputs)
+        ok_new = True if not expect_new else (new_acc is not None and new_acc >= min_new_acc)
+        accept = bool(ok_fr and ok_drop and ok_new)
+        reasons = []
+        if not ok_fr:
+            reasons.append(f"maxFR {max_fr:.3f} >= {max_forgetting:.2f}")
+        if not ok_drop:
+            reasons.append(f"drop(old) {old_only_drop:.3f} > {max_avg_drop:.2f}")
+        if not ok_new:
+            if new_acc is None:
+                reasons.append(f"new_class_acc missing (< {min_new_acc:.2f})")
+            else:
+                reasons.append(f"new_class_acc {new_acc:.3f} < {min_new_acc:.2f}")
+        reason = ("pass (strict: maxFR, old-drop, and new_class_acc within thresholds)"
+                  if accept else "reject: " + ", ".join(reasons))
+    else:
+        eff_drop = old_only_drop if drop_mode == "old" else drop
+        ok_drop = eff_drop <= max_avg_drop
+        accept = bool(ok_fr and ok_drop)
+        reasons = []
+        if not ok_fr:
+            reasons.append(f"maxFR {max_fr:.3f} >= {max_forgetting:.2f}")
+        if not ok_drop:
+            reasons.append(f"drop({drop_mode}) {eff_drop:.3f} > {max_avg_drop:.2f}")
+        reason = "pass (both maxFR and drop within thresholds)" if accept else "reject: " + ", ".join(reasons)
 
     return GateResult(
         accept=accept, forgetting=fr, max_forgetting=max_fr, worst_class=worst,
         avg_old=avg_old, avg_new=avg_new, avg_drop=drop, old_only_drop=old_only_drop,
         new_class_acc=new_acc, acc_old_per_class=acc_old_map, acc_new_per_class=acc_new_full,
-        support=support, ignored=ignored, reason=reason
+        support=support, ignored=ignored, reason=reason,
+        gate_mode=gate_mode, min_new_acc=min_new_acc,
     )
 
 
 def print_gate(res: GateResult, class_names: List[str]) -> None:
     worst_name = class_names[res.worst_class] if res.worst_class is not None else "none"
+    new_cs = [c for c in res.acc_new_per_class if c not in res.forgetting]
+    n_new = res.support.get(new_cs[0]) if new_cs else None
+    new_info = ""
+    if res.new_class_acc is not None:
+        new_info = f" | new class acc {res.new_class_acc:.3f}" + (f" (n={n_new})" if n_new is not None else "")
     print(f"  gate: {'ACCEPT' if res.accept else 'REJECT'} ({res.reason}) | max forgetting {res.max_forgetting:+.3f} "
           f"on {worst_name} | avg acc {res.avg_old:.3f} -> {res.avg_new:.3f} "
-          f"(drop {res.avg_drop:+.3f}, old-only drop {res.old_only_drop:+.3f})"
-          + (f" | new class acc {res.new_class_acc:.3f}" if res.new_class_acc is not None else ""))
+          f"(drop {res.avg_drop:+.3f}, old-only drop {res.old_only_drop:+.3f}){new_info}")
     for c, f in sorted(res.forgetting.items()):
         n = res.support.get(c, 0)
         tag = f" (ignored, n={n})" if c in res.ignored else f" (n={n})"
@@ -561,12 +608,46 @@ class EpisodeLog:
 
 
 def learn_candidate(model, memory: MemoryModule, X_new: np.ndarray, class_names: List[str], cfg: UpdateConfig,
-                    name: str, gate_min_support: int = 20, drop_mode: str = "all"):
+                    name: str, gate_min_support: int = 20, drop_mode: str = "all",
+                    min_samples: int = 100, gate_mode: str = "strict", min_new_acc: float = 0.50):
     """Update + gate + commit for an already collected candidate class. Returns (model, gate result, accepted)."""
+    req_samples = max(2, min_samples)
+    if len(X_new) < req_samples:
+        acc_old_map = per_class_accuracy(model, memory.vd1)
+        support = {int(c): int((memory.vd1[1] == c).sum()) for c in np.unique(memory.vd1[1])}
+        eligible_accs = [acc_old_map[c] for c in acc_old_map if support.get(c, 0) >= gate_min_support]
+        avg_old = float(np.mean(eligible_accs)) if eligible_accs else (
+            float(np.mean(list(acc_old_map.values()))) if acc_old_map else 0.0
+        )
+        res = GateResult(
+            accept=False,
+            forgetting={c: 0.0 for c in acc_old_map},
+            max_forgetting=0.0,
+            worst_class=None,
+            avg_old=avg_old,
+            avg_new=avg_old,
+            avg_drop=0.0,
+            old_only_drop=0.0,
+            new_class_acc=None,
+            acc_old_per_class=acc_old_map,
+            acc_new_per_class=dict(acc_old_map),
+            support=support,
+            ignored=sorted(c for c in acc_old_map if support.get(c, 0) < gate_min_support),
+            reason=f"reject: too few collected packets ({len(X_new)} < {req_samples})",
+            gate_mode=gate_mode,
+            min_new_acc=min_new_acc,
+        )
+        print_gate(res, class_names + [name])
+        return model, res, False
+
     new_label = n_outputs(model)
     X_tr, vd_new = memory.split_new_class(X_new, new_label)
     model_u = incremental_update(model, X_tr, memory.ild1, new_label, cfg, seed=memory.seed)
-    res = gate(model, model_u, memory.vd1, vd_new, min_support=gate_min_support, drop_mode=drop_mode)
+    res = gate(
+        model, model_u, memory.vd1, vd_new,
+        min_support=gate_min_support, drop_mode=drop_mode,
+        gate_mode=gate_mode, min_new_acc=min_new_acc,
+    )
     print_gate(res, class_names + [name])
     if res.accept:
         memory.commit_new_class(X_tr, vd_new, new_label)
@@ -578,7 +659,8 @@ def learn_candidate(model, memory: MemoryModule, X_new: np.ndarray, class_names:
 def run_episode(model, memory: MemoryModule, X_stream: np.ndarray, t: float, class_names: List[str],
                 cfg: UpdateConfig, min_run: int = 4, true_names: Optional[np.ndarray] = None,
                 gate_min_support: int = 20, temperature: float = 1.0, drop_mode: str = "all",
-                true_attack: str = ""):
+                true_attack: str = "", min_samples: int = 100,
+                gate_mode: str = "strict", min_new_acc: float = 0.50):
     """class_names is extended in place when an update is accepted."""
     name = f"Unknown-{sum(n.startswith('Unknown-') for n in class_names) + 1}"
     runs, flags, col = collect_unknown_runs(model, X_stream, t, min_run, temperature=temperature)
@@ -591,25 +673,29 @@ def run_episode(model, memory: MemoryModule, X_stream: np.ndarray, t: float, cla
         vals, counts = np.unique(true_names[idx], return_counts=True)
         log.purity = float(counts.max() / counts.sum())
         print(f"  purity {log.purity:.3f} (majority: {vals[counts.argmax()]})")
-    if len(idx) < 2 * min_run:
+    req_samples = max(2, min_samples)
+    if len(idx) < req_samples:
         log.notes.append("too few collected packets, nothing learned")
-        print("  too few collected packets, nothing learned")
+        print(f"  too few collected packets ({len(idx)} < {req_samples}), nothing learned")
         return model, log
     model, log.gate, log.accepted = learn_candidate(
         model, memory, X_stream[idx], class_names, cfg, name,
-        gate_min_support=gate_min_support, drop_mode=drop_mode
+        gate_min_support=gate_min_support, drop_mode=drop_mode,
+        min_samples=min_samples, gate_mode=gate_mode, min_new_acc=min_new_acc,
     )
     return model, log
 
 
 def benign_negative_test(model, memory: MemoryModule, X_benign: np.ndarray, class_names: List[str],
-                         cfg: UpdateConfig, gate_min_support: int = 20, drop_mode: str = "all") -> GateResult:
+                         cfg: UpdateConfig, gate_min_support: int = 20, drop_mode: str = "all",
+                         min_samples: int = 2, gate_mode: str = "strict", min_new_acc: float = 0.50) -> GateResult:
     """Feed BENIGN rows as if they were a new attack. Expected: REJECT. Memory and model are never changed."""
     print("[benign negative test]")
     mem = copy.deepcopy(memory)
     names = list(class_names)
     _, res, _ = learn_candidate(model, mem, X_benign, names, cfg, "Fake-BENIGN",
-                                gate_min_support=gate_min_support, drop_mode=drop_mode)
+                                gate_min_support=gate_min_support, drop_mode=drop_mode,
+                                min_samples=min_samples, gate_mode=gate_mode, min_new_acc=min_new_acc)
     return res
 
 
@@ -625,13 +711,21 @@ def main():
     ap.add_argument("--sweep", default=None, help="comma-separated coverages to sweep in week 3 (e.g. 0.80,0.90,0.95,0.99)")
     ap.add_argument("--temp-scale", action="store_true", help="fit temperature T on known validation logits via NLL")
     ap.add_argument("--min-run", type=int, default=4)
+    ap.add_argument("--min-samples", type=int, default=None,
+                    help="minimum collected unknown packets before updating (default: 100, or 16 in --smoke)")
     ap.add_argument("--stream-frac", type=float, default=0.60, help="share of each unknown class used as stream")
     ap.add_argument("--benign-block", type=int, default=300, help="BENIGN rows before and after each attack block")
     ap.add_argument("--dedup", action="store_true", help="C1 offline strict-majority payload conflict cleaning")
     ap.add_argument("--vd-min", type=int, default=30, help="minimum VD1 rows per class")
+    ap.add_argument("--vd-new-frac", type=float, default=0.20, help="validation fraction held out for a new class")
+    ap.add_argument("--vd-new-min", type=int, default=50, help="minimum validation rows held out for a new class")
     ap.add_argument("--gate-min-support", type=int, default=30, help="minimum VD1 support for a class to decide gate")
     ap.add_argument("--drop-mode", choices=["all", "old"], default="all",
-                    help="'all' includes new class in avg_new; 'old' computes drop over old classes only")
+                    help="'all' includes new class in avg_new; 'old' computes drop over old classes only (standard mode)")
+    ap.add_argument("--gate-mode", choices=["strict", "standard"], default="strict",
+                    help="'strict' evaluates old drop independently and requires new_class_acc >= --min-new-acc")
+    ap.add_argument("--min-new-acc", type=float, default=0.50,
+                    help="minimum new-class validation accuracy required in strict gate mode")
     ap.add_argument("--wa-gamma", type=float, default=0.83)
     ap.add_argument("--new-class-cap", type=int, default=320)
     ap.add_argument("--dump", default=None, help="optional path to write full JSON experiment dump")
@@ -707,7 +801,12 @@ def main():
     print("week 3:", json.dumps(rep, indent=2))
 
     # ---- week 4/5: memory, episodes, gate ----
-    memory = MemoryModule.build((Xk[tr], yk[tr]), (Xk[va], yk[va]), vd_min_per_class=args.vd_min, seed=args.seed)
+    eff_min_samples = (16 if args.smoke else 100) if args.min_samples is None else args.min_samples
+    memory = MemoryModule.build(
+        (Xk[tr], yk[tr]), (Xk[va], yk[va]),
+        vd_min_per_class=args.vd_min, seed=args.seed,
+        vd_new_frac=args.vd_new_frac, vd_new_min=args.vd_new_min,
+    )
     print("memory:", memory.summary())
     benign_te = te[yk[te] == label_map[BENIGN_NAME]]
     cfg = UpdateConfig(wa_gamma=args.wa_gamma, new_class_cap=args.new_class_cap)
@@ -733,7 +832,8 @@ def main():
         model, log = run_episode(
             model, memory, X_stream, t, class_names, cfg, args.min_run, truth,
             gate_min_support=args.gate_min_support, temperature=temperature,
-            drop_mode=args.drop_mode, true_attack=name
+            drop_mode=args.drop_mode, true_attack=name,
+            min_samples=eff_min_samples, gate_mode=args.gate_mode, min_new_acc=args.min_new_acc,
         )
         conf, pred, after_unknown = detect_unknown(model, X_hold, t, temperature=temperature)
         log.heldout_before_unknown_rate = float(before.mean()) if len(before) else float("nan")
@@ -757,7 +857,8 @@ def main():
     pool = rest if len(rest) >= 2 * args.min_run else benign_te
     fake = rng.choice(pool, size=min(1000, len(pool)), replace=False)
     neg = benign_negative_test(model, memory, Xk[fake], class_names, cfg,
-                               gate_min_support=args.gate_min_support, drop_mode=args.drop_mode)
+                               gate_min_support=args.gate_min_support, drop_mode=args.drop_mode,
+                               gate_mode=args.gate_mode, min_new_acc=args.min_new_acc)
     print(f"benign negative test -> {'ACCEPT (gate too loose!)' if neg.accept else 'REJECT (expected)'}")
 
     final_map = {n: i for i, n in enumerate(class_names)}
@@ -801,7 +902,9 @@ def main():
         sk.log_result(
             args.who,
             f"[W3-W6] pipeline {args.model}{suffix}, dedup={args.dedup}, seed={args.seed}, vd_min={args.vd_min}, "
-            f"gate_min_support={args.gate_min_support}, drop_mode={args.drop_mode}, T={temperature:.3f}, "
+            f"vd_new=({args.vd_new_frac},{args.vd_new_min}), min_samples={eff_min_samples}, "
+            f"gate_min_support={args.gate_min_support}, gate_mode={args.gate_mode}, min_new_acc={args.min_new_acc}, "
+            f"drop_mode={args.drop_mode}, T={temperature:.3f}, "
             f"t={t:.4f} (cov {args.coverage}), min_run {args.min_run}, {cfg}",
             "; ".join(ep_parts + [neg_str])
         )
