@@ -91,6 +91,8 @@ def main():
     ap.add_argument("--k", type=int, default=6)
     ap.add_argument("--W", type=int, default=30)
     ap.add_argument("--cap", type=int, default=320)
+    ap.add_argument("--maha", action="store_true",
+                    help="also score the global Mahalanobis variants (maha_pooled, maha_class); writes a *_maha.csv file")
     args = ap.parse_args()
     key = args.hold.lower(); tag = f"_pseudo_{key}" + ("_kdedup" if args.dedup_known else "")
 
@@ -154,6 +156,14 @@ def main():
             print(f"hybrid on held-out: softmax fires {np.mean(r_soft > 1):.3f}, knn fires {np.mean(r_knn > 1):.3f}, "
                   f"both {np.mean((r_soft > 1) & (r_knn > 1)):.3f}")
     thr["hybrid"] = 1.0
+    
+    if args.maha:      # global Mahalanobis, two threshold rules; thresholds from known VALIDATION only, like every other scorer
+        for name_, mode in (("maha_pooled", "pooled"), ("maha_class", "per_class")):
+            fm = scorers.FeatureScorer("maha", thr_mode=mode, coverage=args.coverage).fit(model, Xk2[tr], y[tr], Xk2[va])
+            for part, X_ in (("known", Xk2[te]), ("unk", Xp)):
+                s, pred = fm.score(model, X_)
+                S[part][name_] = s / np.maximum(fm.thr[pred], 1e-4)    # ratio: 1.0 = threshold
+            thr[name_] = 1.0
 
     # ---- stream: 300 BENIGN, 60% of the held-out class in file order, 300 BENIGN ----
     rng = np.random.default_rng(args.seed)
@@ -161,7 +171,7 @@ def main():
     n_att = int(0.6 * len(Xp)); is_att = np.r_[np.zeros(300, bool), np.ones(n_att, bool), np.zeros(300, bool)]
 
     rows = []
-    for k in ["softmax", "maxlogit", "energy", "knn", "kmeans", "hybrid"]:
+    for k in ["softmax", "maxlogit", "energy", "knn", "kmeans", "hybrid"] + (["maha_pooled", "maha_class"] if args.maha else []):
         auc, tpr5 = metrics(S["known"][k], S["unk"][k])
         flags_k = S["known"][k] > thr[k]; flags_u = S["unk"][k] > thr[k]
         stream = np.r_[S["known"][k][b1], S["unk"][k][:n_att], S["known"][k][b2]] > thr[k]
@@ -182,7 +192,7 @@ def main():
 ))
     rule_tag = f"run{args.min_run}" if args.collect_rule == "run4" else f"win{args.k}of{args.W}"
     df = pd.DataFrame(rows); print(df.to_string(index=False))
-    df.to_csv(os.path.join(args.out, f"pseudo{tag}_{rule_tag}_cap{args.cap}_seed{args.seed}.csv"), index=False)
+    df.to_csv(os.path.join(args.out, f"pseudo{tag}_{rule_tag}_cap{args.cap}_seed{args.seed}{'_maha' if args.maha else ''}.csv"), index=False)
 
 if __name__ == "__main__":
     main()

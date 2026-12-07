@@ -10,7 +10,10 @@
     "PortScan": 7,
     "SSH-Patator": 8,
     "Web Attack \u2013 Brute Force": 9,
-    "Web Attack \u2013 XSS": 10
+    "Web Attack \u2013 XSS": 10,
+    "Unknown-1": 11
   },
-  "true_source": {}
+  "true_source": {
+    "Unknown-1": "DoS slowloris"
+  }
 }
