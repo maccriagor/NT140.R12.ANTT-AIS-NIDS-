@@ -45,6 +45,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 # Importing models.registry first runs models/__init__.py, which imports every model file so each one registers.
 from models.registry import MODELS, N_BYTES
+from preprocess import payload_group_keys
 
 # ----------------------------------------------------------------------------
 # 0. Config
@@ -64,6 +65,11 @@ RESULTS_PATH = "results.md"
 SMOKE_PER_CLASS = 80                             # rows per class in --smoke mode
 SMOKE_EPOCHS = 2
 SMOKE_DIR = "smoke_out"
+SPLIT_MODES = ("row", "group")                   # row = old behaviour; group = identical payloads stay together
+GROUP_KEYS = ("exact", "canonical")              # how payloads are grouped for split_mode="group"
+EXTRA_FEATS = ("ttl", "len", "proto", "iat")     # optional columns appended after the 1500 payload bytes
+LEN_SCALE = 1500                                 # total_len / 1500, clipped at 1 (plan.md)
+IAT_LOG10_RANGE = (-6.0, 1.0)                    # t_delta clipped to 1 us .. 10 s, log10 mapped to 0..1
 
 
 def set_seed(seed: int = SEED) -> None:
@@ -80,12 +86,67 @@ def _matches(label: str, keys) -> bool:
     return any(k in low for k in keys)
 
 
-def load_sample(path: str = SAMPLE_PATH):
-    """Return X (N,1500) uint8 and labels (N,) as strings. Extra columns are ignored for now."""
+def parse_extra_feats(feats) -> tuple:
+    """'iat,ttl' or ['iat', 'ttl'] -> ('ttl', 'iat'), always in EXTRA_FEATS order; '' or None -> ()."""
+    if not feats:
+        return ()
+    items = feats.split(",") if isinstance(feats, str) else list(feats)
+    items = {f.strip().lower() for f in items if f.strip()}
+    bad = items - set(EXTRA_FEATS)
+    if bad:
+        raise ValueError(f"unknown extra feature(s) {sorted(bad)}; choose from {EXTRA_FEATS}")
+    return tuple(f for f in EXTRA_FEATS if f in items)
+
+
+def encode_extra_features(df: pd.DataFrame, feats) -> np.ndarray:
+    """Header/time columns as extra uint8 'bytes', so to_input()'s /255 gives the plan.md scaling:
+    ttl/255; min(total_len, 1500)/1500; protocol as two 0/1 columns (tcp, udp); log10(t_delta) mapped to 0..1.
+    TCP flags are not in capped_sample.pkl, so they cannot be added here."""
+    feats = parse_extra_feats(feats)
+    cols = []
+    if "ttl" in feats:
+        cols.append(df["ttl"].to_numpy(dtype=float).clip(0, 255))
+    if "len" in feats:
+        cols.append(np.round(255 * df["total_len"].to_numpy(dtype=float).clip(0, LEN_SCALE) / LEN_SCALE))
+    if "proto" in feats:
+        p = df["protocol"]
+        if pd.api.types.is_numeric_dtype(p):                   # IP protocol numbers: 6 = TCP, 17 = UDP
+            tcp, udp = p.eq(6).to_numpy(), p.eq(17).to_numpy()
+        else:                                                  # strings 'tcp' / 'udp' (capped_sample.pkl)
+            s = p.astype(str).str.strip().str.lower()
+            tcp, udp = s.eq("tcp").to_numpy(), s.eq("udp").to_numpy()
+        cols += [255.0 * tcp, 255.0 * udp]
+    if "iat" in feats:
+        lo, hi = IAT_LOG10_RANGE
+        t = np.nan_to_num(df["t_delta"].to_numpy(dtype=float), nan=0.0).clip(10 ** lo, 10 ** hi)
+        cols.append(np.round(255 * (np.log10(t) - lo) / (hi - lo)))
+    if not cols:
+        return np.empty((len(df), 0), dtype=np.uint8)
+    return np.stack(cols, axis=1).astype(np.uint8)
+
+
+def run_suffix(split_mode: str = "row", group_key: str = "exact", extra_feats=()) -> str:
+    """File-name tag so splits and weights of different settings never overwrite each other.
+    row split + payload only -> '' (the old file names stay valid)."""
+    tag = ""
+    if split_mode == "group":
+        tag += "_grp" if group_key == "exact" else "_grpcanon"
+    feats = parse_extra_feats(extra_feats)
+    if feats:
+        tag += "_x" + "-".join(feats)
+    return tag
+
+
+def load_sample(path: str = SAMPLE_PATH, extra_feats=()):
+    """Return X (N, 1500 + k) uint8 and labels (N,) as strings. The first 1500 columns are always the payload;
+    with extra_feats (see encode_extra_features) k header/time columns follow. Default: payload only, k = 0."""
     df = pd.read_pickle(path)
     payload_cols = [c for c in df.columns if c not in META_COLS]
     assert len(payload_cols) == N_BYTES, f"expected {N_BYTES} payload columns, got {len(payload_cols)}"
     X = np.ascontiguousarray(df[payload_cols].to_numpy(dtype=np.uint8))
+    extra = encode_extra_features(df, extra_feats)
+    if extra.shape[1]:
+        X = np.ascontiguousarray(np.concatenate([X, extra], axis=1))
     labels = df["label"].astype(str).str.strip().to_numpy()
     return X, labels
 
@@ -137,27 +198,83 @@ def class_names(label_map: dict) -> list:
     return [n for n, _ in sorted(label_map.items(), key=lambda kv: kv[1])]
 
 
-def make_splits(y: np.ndarray, seed: int = SEED):
-    """Stratified 70/15/15 -> index arrays (train, val, test) into the known rows."""
+def make_splits(y: np.ndarray, seed: int = SEED, groups=None, split_mode: str = "row"):
+    """70/15/15 -> index arrays (train, val, test) into the known rows.
+    split_mode="row"  : stratified by class, row by row (original behaviour, unchanged).
+    split_mode="group": rows sharing a key in `groups` always go to the same split (see group_splits)."""
+    if split_mode == "group":
+        if groups is None:
+            raise ValueError("split_mode='group' needs groups (one key per row)")
+        return group_splits(y, groups, seed)
+    if split_mode != "row":
+        raise ValueError(f"split_mode must be one of {SPLIT_MODES}, got '{split_mode}'")
     idx = np.arange(len(y))
     tr, tmp = train_test_split(idx, test_size=HOLDOUT_FRAC, stratify=y, random_state=seed)
     va, te = train_test_split(tmp, test_size=0.50, stratify=y[tmp], random_state=seed)
     return tr, va, te
 
 
-def fingerprint(lk, seed: int) -> str:
+def group_splits(y: np.ndarray, groups, seed: int = SEED, holdout: float = HOLDOUT_FRAC):
+    """Assign whole groups (identical payloads) to train/val/test; no group ever crosses splits.
+    Each group counts for its majority label. Within a class, groups are first sorted into size bands
+    (1-9, 10-99, 100-999, 1000+ rows) and every band is split 70/15/15 on its own: largest group first,
+    ties in random order, each to the split furthest below its target. Without the bands the big duplicate
+    groups fill train and all one-off payloads land in val/test (seed 42: all 2,405 'POST /dv/login.php'
+    Brute Force rows, recall 0.013). A class with fewer than 3 groups cannot reach every split; it is
+    reported, not forced (forcing it would put copies of one payload in both train and test)."""
+    rng = np.random.default_rng(seed)
+    y = np.asarray(y)
+    gid = np.unique(np.asarray(groups), return_inverse=True)[1].ravel()
+    n_groups, n_cls = int(gid.max()) + 1, int(y.max()) + 1
+    counts = np.zeros((n_groups, n_cls), dtype=np.int64)
+    np.add.at(counts, (gid, y), 1)
+    size, label = counts.sum(axis=1), counts.argmax(axis=1)
+    band = np.floor(np.log10(size)).astype(int)                # 0: 1-9 rows, 1: 10-99, 2: 100-999, 3: 1000+
+    fracs = np.array([1.0 - holdout, holdout / 2, holdout / 2])
+    split_of_group = np.zeros(n_groups, dtype=np.int64)
+    for c in range(n_cls):
+        for b in np.unique(band[label == c]):
+            gs = rng.permutation(np.flatnonzero((label == c) & (band == b)))
+            gs = gs[np.argsort(-size[gs], kind="stable")]      # largest first; equal sizes stay shuffled
+            target, filled = fracs * size[gs].sum(), np.zeros(3)
+            for g in gs:
+                s = int(np.argmax(target - filled))            # the split furthest below its target
+                split_of_group[g] = s
+                filled[s] += size[g]
+    split = split_of_group[gid]
+    tr, va, te = (np.flatnonzero(split == s) for s in range(3))
+    for c in range(n_cls):
+        n = [int((y[idx] == c).sum()) for idx in (tr, va, te)]
+        if min(n) == 0:
+            print(f"WARNING group split: class {c} -> train/val/test {n[0]}/{n[1]}/{n[2]} "
+                  f"({int((label == c).sum())} payload group(s)); it cannot be tested on unseen payloads")
+    return tr, va, te
+
+
+def split_table(y: np.ndarray, sp: dict, names: list) -> str:
+    """Rows per class in each split, to check that every class reaches val and test."""
+    rows = {n: [int((y[sp[k]] == i).sum()) for k in ("train", "val", "test")] for i, n in enumerate(names)}
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["train", "val", "test"]).to_string()
+
+
+def fingerprint(lk, seed: int, split_mode: str = "row", group_key: str = "exact") -> str:
     """Hash of the known-row label sequence, the split fraction and the seed. A teammate with a different
     capped_sample.pkl or row order would get indices pointing at different rows, and a changed fraction or
-    seed would leave an old file silently in use; in every case the load fails loudly instead."""
+    seed would leave an old file silently in use; in every case the load fails loudly instead.
+    Row mode hashes exactly as before, so split files already in git keep loading."""
     h = hashlib.sha1()
     h.update("\n".join(lk).encode())
     h.update(f"|holdout={HOLDOUT_FRAC}|seed={seed}".encode())
+    if split_mode != "row":
+        h.update(f"|split={split_mode}|key={group_key}".encode())
     return h.hexdigest()[:16]
 
 
-def load_or_make_splits(yk, lk, seed: int, path: str, reuse: bool = True) -> dict:
-    """Reuse the saved split file if present (and compatible); otherwise create and save it."""
-    fp = fingerprint(lk, seed)
+def load_or_make_splits(yk, lk, seed: int, path: str, reuse: bool = True,
+                        split_mode: str = "row", X=None, group_key: str = "exact") -> dict:
+    """Reuse the saved split file if present (and compatible); otherwise create and save it.
+    split_mode="group" also needs X (the known rows) to compute the payload groups."""
+    fp = fingerprint(lk, seed, split_mode, group_key)
     if reuse and os.path.exists(path):
         z = np.load(path, allow_pickle=False)
         if str(z["fingerprint"]) != fp:
@@ -167,7 +284,12 @@ def load_or_make_splits(yk, lk, seed: int, path: str, reuse: bool = True) -> dic
             )
         print(f"loaded splits from {path}")
         return {k: z[k] for k in ("train", "val", "test")}
-    tr, va, te = make_splits(yk, seed)
+    groups = None
+    if split_mode == "group":
+        if X is None:
+            raise ValueError("split_mode='group' needs X (the known rows) to build payload groups")
+        groups = payload_group_keys(X, group_key)
+    tr, va, te = make_splits(yk, seed, groups=groups, split_mode=split_mode)
     np.savez(path, train=tr, val=va, test=te, fingerprint=np.array(fp))
     print(f"saved splits to {path}")
     return {"train": tr, "val": va, "test": te}
@@ -187,21 +309,23 @@ def to_input(xb: torch.Tensor) -> torch.Tensor:
 # ----------------------------------------------------------------------------
 # 2. Model contract (stream B writes the models themselves, in models/)
 # ----------------------------------------------------------------------------
-def build_model(name: str, n_classes: int) -> nn.Module:
+def build_model(name: str, n_classes: int, input_dim: int = N_BYTES) -> nn.Module:
+    """input_dim = X.shape[1]: 1500 for payload only, more with --extra-feats. Models that never needed it
+    are still called as before (n_classes only), so they keep working on payload-only runs."""
     if name not in MODELS:
         raise KeyError(f"unknown model '{name}'; registered: {sorted(MODELS)}")
-    model = MODELS[name](n_classes)
-    check_interface(model, n_classes)
+    cls = MODELS[name]
+    model = cls(n_classes) if input_dim == N_BYTES else cls(n_classes, input_dim=input_dim)
+    check_interface(model, n_classes, input_dim)
     return model
 
 
-def check_interface(model: nn.Module, n_classes: int) -> None:
+def check_interface(model: nn.Module, n_classes: int, input_dim: int = N_BYTES) -> None:
     """Fails loudly if a model breaks the shared contract."""
     assert isinstance(getattr(model, "head", None), nn.Linear), "model.head must be an nn.Linear"
     model.eval()
     with torch.no_grad():
-        out = model(torch.rand(2, N_BYTES))
-    assert out.shape == (2, n_classes), f"expected (2,{n_classes}), got {tuple(out.shape)}"
+        out = model(torch.rand(2, input_dim))
 
 
 # ----------------------------------------------------------------------------
@@ -307,15 +431,23 @@ def main():
     ap.add_argument("--who", default="unknown")
     ap.add_argument("--smoke", action="store_true",
                     help=f"~{SMOKE_PER_CLASS} rows per class, {SMOKE_EPOCHS} epochs, outputs go to ./{SMOKE_DIR}")
+    ap.add_argument("--split-mode", choices=SPLIT_MODES, default="row",
+                    help="row = stratified row split (old behaviour); group = identical payloads never cross splits")
+    ap.add_argument("--group-key", choices=GROUP_KEYS, default="exact",
+                    help="with --split-mode group: exact = identical payload bytes; canonical = also merge DoS templates")
+    ap.add_argument("--extra-feats", default="",
+                    help="comma list from ttl,len,proto,iat appended after the 1500 payload bytes (default: none)")
     args = ap.parse_args()
 
     out = SMOKE_DIR if args.smoke else "."
     os.makedirs(out, exist_ok=True)
     epochs = min(args.epochs, SMOKE_EPOCHS) if args.smoke else args.epochs
-    tag = f"{args.model}_seed{args.seed}"
+    suffix = run_suffix(args.split_mode, args.group_key, args.extra_feats)
+    tag = f"{args.model}_seed{args.seed}{suffix}"
 
     set_seed(args.seed)
-    X, labels = load_sample()
+    X, labels = load_sample(extra_feats=args.extra_feats)
+    print(f"input width {X.shape[1]} (payload {N_BYTES} + extra {X.shape[1] - N_BYTES})")
     if args.smoke:
         X, labels = smoke_subsample(X, labels, seed=args.seed)
         print(f"SMOKE MODE: {len(labels)} rows")
@@ -329,15 +461,17 @@ def main():
         print(f"  {i:2d} {name}: {(yk == i).sum()}")
 
     sp = load_or_make_splits(yk, lk, args.seed,
-                             os.path.join(out, f"splits_seed{args.seed}.npz"), reuse=not args.smoke)
+                             os.path.join(out, f"splits_seed{args.seed}{suffix}.npz"), reuse=not args.smoke,
+                             split_mode=args.split_mode, X=Xk, group_key=args.group_key)
     tr, va, te = sp["train"], sp["val"], sp["test"]
-    print(f"known split: train {len(tr)}, val {len(va)}, test {len(te)}")
+    print(f"known split ({args.split_mode}): train {len(tr)}, val {len(va)}, test {len(te)}")
+    print(split_table(yk, sp, class_names(label_map)))
 
     train_loader = make_loader(Xk[tr], yk[tr], shuffle=True)
     val_loader = make_loader(Xk[va], yk[va], shuffle=False)
     test_loader = make_loader(Xk[te], yk[te], shuffle=False)
 
-    model = build_model(args.model, n_classes)
+    model = build_model(args.model, n_classes, input_dim=Xk.shape[1])
     best_val, mean_epoch = fit(model, train_loader, val_loader, tag, epochs,
                                weights_dir=os.path.join(out, WEIGHTS_DIR))
 
@@ -348,9 +482,9 @@ def main():
     print(f"saved confusion matrix to {conf_path}")
 
     if not args.smoke:  # smoke runs never touch the shared results log
-        log_result(args.who, f"{args.model}, {epochs} ep, bs {BATCH_SIZE}, lr {LR}, seed {args.seed}",
-                   f"test acc {res['accuracy']:.4f}, macro-F1 {res['macro_f1']:.4f}, "
-                   f"test loss {res['loss']:.4f}, mean epoch {mean_epoch:.1f}s")
+        log_result(args.who, f"{args.model}, {epochs} ep, bs {BATCH_SIZE}, lr {LR}, seed {args.seed}, "
+                             f"split {args.split_mode}/{args.group_key}, feats {args.extra_feats or 'payload'}",
+                             f"test loss {res['loss']:.4f}, mean epoch {mean_epoch:.1f}s")
 
 
 if __name__ == "__main__":
