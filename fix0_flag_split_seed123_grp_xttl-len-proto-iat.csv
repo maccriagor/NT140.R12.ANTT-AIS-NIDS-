@@ -1,0 +1,61 @@
+seed,coverage,cls,group,n,flag
+123,0.8,Bot,shared,1,1.0
+123,0.8,Bot,distinct,2542,0.509441384736428
+123,0.8,Bot,shared(train only),1,1.0
+123,0.8,Bot,shared(C1 key),3,0.3333333333333333
+123,0.8,Bot,distinct(C1 key),2540,0.5098425196850394
+123,0.8,DoS Hulk,shared,2101,0.1399333650642551
+123,0.8,DoS Hulk,distinct,7899,0.07431320420306368
+123,0.8,DoS Hulk,shared(train only),1733,0.11194460473167916
+123,0.8,DoS Hulk,shared(C1 key),10000,0.0881
+123,0.8,DoS Hulk,distinct(C1 key),0,
+123,0.8,DoS slowloris,shared,3416,0.4616510538641686
+123,0.8,DoS slowloris,distinct,6584,0.05179222357229648
+123,0.8,DoS slowloris,shared(train only),3374,0.46413752222880855
+123,0.8,DoS slowloris,shared(C1 key),9999,0.19171917191719173
+123,0.8,DoS slowloris,distinct(C1 key),1,1.0
+123,0.9,Bot,shared,1,1.0
+123,0.9,Bot,distinct,2542,0.5090479937057435
+123,0.9,Bot,shared(train only),1,1.0
+123,0.9,Bot,shared(C1 key),3,0.3333333333333333
+123,0.9,Bot,distinct(C1 key),2540,0.5094488188976378
+123,0.9,DoS Hulk,shared,2101,0.13802950975725845
+123,0.9,DoS Hulk,distinct,7899,0.07165463982782631
+123,0.9,DoS Hulk,shared(train only),1733,0.10963646855164455
+123,0.9,DoS Hulk,shared(C1 key),10000,0.0856
+123,0.9,DoS Hulk,distinct(C1 key),0,
+123,0.9,DoS slowloris,shared,3416,0.4616510538641686
+123,0.9,DoS slowloris,distinct,6584,0.04981773997569866
+123,0.9,DoS slowloris,shared(train only),3374,0.46413752222880855
+123,0.9,DoS slowloris,shared(C1 key),9999,0.19041904190419043
+123,0.9,DoS slowloris,distinct(C1 key),1,1.0
+123,0.95,Bot,shared,1,1.0
+123,0.95,Bot,distinct,2542,0.508654602675059
+123,0.95,Bot,shared(train only),1,1.0
+123,0.95,Bot,shared(C1 key),3,0.3333333333333333
+123,0.95,Bot,distinct(C1 key),2540,0.5090551181102362
+123,0.95,DoS Hulk,shared,2101,0.1256544502617801
+123,0.95,DoS Hulk,distinct,7899,0.048107355361438155
+123,0.95,DoS Hulk,shared(train only),1733,0.09924985574148874
+123,0.95,DoS Hulk,shared(C1 key),10000,0.0644
+123,0.95,DoS Hulk,distinct(C1 key),0,
+123,0.95,DoS slowloris,shared,3416,0.4607728337236534
+123,0.95,DoS slowloris,distinct,6584,0.030984204131227218
+123,0.95,DoS slowloris,shared(train only),3374,0.46354475400118555
+123,0.95,DoS slowloris,shared(C1 key),9999,0.1777177717771777
+123,0.95,DoS slowloris,distinct(C1 key),1,1.0
+123,0.99,Bot,shared,1,1.0
+123,0.99,Bot,distinct,2542,0.02714398111723053
+123,0.99,Bot,shared(train only),1,1.0
+123,0.99,Bot,shared(C1 key),3,0.3333333333333333
+123,0.99,Bot,distinct(C1 key),2540,0.02716535433070866
+123,0.99,DoS Hulk,shared,2101,0.0794859590671109
+123,0.99,DoS Hulk,distinct,7899,0.005317128750474744
+123,0.99,DoS Hulk,shared(train only),1733,0.07674552798615118
+123,0.99,DoS Hulk,shared(C1 key),10000,0.0209
+123,0.99,DoS Hulk,distinct(C1 key),0,
+123,0.99,DoS slowloris,shared,3416,0.4560889929742389
+123,0.99,DoS slowloris,distinct,6584,0.003948967193195626
+123,0.99,DoS slowloris,shared(train only),3374,0.46117368109069357
+123,0.99,DoS slowloris,shared(C1 key),9999,0.15831583158315832
+123,0.99,DoS slowloris,distinct(C1 key),1,1.0
