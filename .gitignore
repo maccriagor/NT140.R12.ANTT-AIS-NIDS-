@@ -3,6 +3,8 @@ capped_sample.pkl
 *.pcap
 *.parquet
 AIS-NIDS.pdf
+*.json
+
 
 weights/
 *.pt
@@ -16,11 +18,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+check*.py
+compare*.py
 
-pseudo_pseudo_*.csv
-splits_seed*_pseudo_*.npz
-check_scorer_know.py
-Payload_data*.csv
+*.csv
 *.zip
 
 .venv/

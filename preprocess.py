@@ -22,6 +22,7 @@ from collections import Counter, defaultdict
 from typing import Dict, Tuple
 
 import numpy as np
+N_PAYLOAD = 1500  # the first 1500 columns of X are payload bytes; extra header/time columns may follow
 
 _HULK_RE = re.compile(
     rb"^GET /\?[A-Z]+=[A-Z]+ HTTP/1\.1\r\nAccept-Encoding: identity\r\nHost: 205\.174\.165\.68\r\nKeep-Alive: \d+\r\n"
@@ -38,6 +39,19 @@ def _canonical_payload_key(b: bytes) -> bytes:
         return b"__TPL_SLOWHTTPTEST_BODY_PARAM__"
     return hashlib.md5(b).digest()
 
+def payload_group_keys(X: np.ndarray, mode: str = "exact") -> np.ndarray:
+    """One key per row for split_mode="group": rows with the same key always go to the same split.
+    Only the payload (first N_PAYLOAD columns) is hashed, so extra header/time columns never change a key.
+      mode="exact"    : MD5 of the payload bytes -> identical payloads share a key.
+      mode="canonical": _canonical_payload_key -> also merges the Hulk/GoldenEye/Slowhttptest HTTP templates
+                        (stricter, but leaves very few groups for GoldenEye and Slowhttptest)."""
+    if mode not in ("exact", "canonical"):
+        raise ValueError(f"mode must be 'exact' or 'canonical', got '{mode}'")
+    P = np.ascontiguousarray(X[:, :N_PAYLOAD])
+    if mode == "exact":
+        return np.array([hashlib.md5(r.tobytes()).hexdigest() for r in P])
+    return np.array([_canonical_payload_key(r.tobytes()).hex() for r in P])
+
 
 def resolve_payload_conflicts(X: np.ndarray, labels: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Dict[str, Tuple[int, int]]]:
     """Drop rows whose canonical 1,500-byte payload key appears under another label with >= count.
@@ -48,7 +62,7 @@ def resolve_payload_conflicts(X: np.ndarray, labels: np.ndarray) -> Tuple[np.nda
         raise ValueError(f"X ({len(X)}) and labels ({len(labels)}) must have the same length")
 
     X_contig = np.ascontiguousarray(X)
-    hashes = [_canonical_payload_key(row.tobytes()) for row in X_contig]
+    hashes = [_canonical_payload_key(row[:N_PAYLOAD].tobytes()) for row in X_contig]  # payload only
 
     cnt: Dict[bytes, Counter] = defaultdict(Counter)
     for h, lab in zip(hashes, labels):

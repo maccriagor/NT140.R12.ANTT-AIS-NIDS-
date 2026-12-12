@@ -1,0 +1,61 @@
+seed,coverage,cls,group,n,flag
+7,0.8,Bot,shared,0,
+7,0.8,Bot,distinct,2543,0.4797483287455761
+7,0.8,Bot,shared(train only),0,
+7,0.8,Bot,shared(C1 key),2,0.0
+7,0.8,Bot,distinct(C1 key),2541,0.4801259346713892
+7,0.8,Infiltration,shared,0,
+7,0.8,Infiltration,distinct,10000,0.0351
+7,0.8,Infiltration,shared(train only),0,
+7,0.8,Infiltration,shared(C1 key),0,
+7,0.8,Infiltration,distinct(C1 key),10000,0.0351
+7,0.8,SSH-Patator,shared,0,
+7,0.8,SSH-Patator,distinct,9999,0.1467146714671467
+7,0.8,SSH-Patator,shared(train only),0,
+7,0.8,SSH-Patator,shared(C1 key),0,
+7,0.8,SSH-Patator,distinct(C1 key),9999,0.1467146714671467
+7,0.9,Bot,shared,0,
+7,0.9,Bot,distinct,2543,0.023987416437278804
+7,0.9,Bot,shared(train only),0,
+7,0.9,Bot,shared(C1 key),2,0.0
+7,0.9,Bot,distinct(C1 key),2541,0.024006296733569462
+7,0.9,Infiltration,shared,0,
+7,0.9,Infiltration,distinct,10000,0.0151
+7,0.9,Infiltration,shared(train only),0,
+7,0.9,Infiltration,shared(C1 key),0,
+7,0.9,Infiltration,distinct(C1 key),10000,0.0151
+7,0.9,SSH-Patator,shared,0,
+7,0.9,SSH-Patator,distinct,9999,0.0007000700070007
+7,0.9,SSH-Patator,shared(train only),0,
+7,0.9,SSH-Patator,shared(C1 key),0,
+7,0.9,SSH-Patator,distinct(C1 key),9999,0.0007000700070007
+7,0.95,Bot,shared,0,
+7,0.95,Bot,distinct,2543,0.023987416437278804
+7,0.95,Bot,shared(train only),0,
+7,0.95,Bot,shared(C1 key),2,0.0
+7,0.95,Bot,distinct(C1 key),2541,0.024006296733569462
+7,0.95,Infiltration,shared,0,
+7,0.95,Infiltration,distinct,10000,0.0151
+7,0.95,Infiltration,shared(train only),0,
+7,0.95,Infiltration,shared(C1 key),0,
+7,0.95,Infiltration,distinct(C1 key),10000,0.0151
+7,0.95,SSH-Patator,shared,0,
+7,0.95,SSH-Patator,distinct,9999,0.0007000700070007
+7,0.95,SSH-Patator,shared(train only),0,
+7,0.95,SSH-Patator,shared(C1 key),0,
+7,0.95,SSH-Patator,distinct(C1 key),9999,0.0007000700070007
+7,0.99,Bot,shared,0,
+7,0.99,Bot,distinct,2543,0.023987416437278804
+7,0.99,Bot,shared(train only),0,
+7,0.99,Bot,shared(C1 key),2,0.0
+7,0.99,Bot,distinct(C1 key),2541,0.024006296733569462
+7,0.99,Infiltration,shared,0,
+7,0.99,Infiltration,distinct,10000,0.0151
+7,0.99,Infiltration,shared(train only),0,
+7,0.99,Infiltration,shared(C1 key),0,
+7,0.99,Infiltration,distinct(C1 key),10000,0.0151
+7,0.99,SSH-Patator,shared,0,
+7,0.99,SSH-Patator,distinct,9999,0.0007000700070007
+7,0.99,SSH-Patator,shared(train only),0,
+7,0.99,SSH-Patator,shared(C1 key),0,
+7,0.99,SSH-Patator,distinct(C1 key),9999,0.0007000700070007

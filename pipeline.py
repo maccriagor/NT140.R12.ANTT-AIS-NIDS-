@@ -45,7 +45,7 @@ import skeleton as sk
 
 Split = Tuple[np.ndarray, np.ndarray]           # (X uint8 (n,1500), y int64 (n,))
 
-UNKNOWN_ORDER = ["hulk", "bot", "slowloris"]    # episode order from plan section 8
+UNKNOWN_ORDER = list(sk.UNKNOWN_KEYS)    # episode order from plan section 8
 BENIGN_NAME = "BENIGN"
 _SCORER_TYPES = ("softmax", "knn", "kmeans", "hybrid")
 _ACTIVE_SCORER_TYPE = "softmax"
@@ -58,11 +58,11 @@ def n_outputs(model: nn.Module) -> int:
     return model.head.out_features
 
 def canon_keys(X):
-    X = np.ascontiguousarray(X)
+    X = np.ascontiguousarray(X[:, :sk.N_BYTES])          # payload only, even with --extra-feats
     return [_canonical_payload_key(r.tobytes()) for r in X]
 
 def row_hashes(X):
-    X = np.ascontiguousarray(X)
+    X = np.ascontiguousarray(X[:, :sk.N_BYTES])          # payload only, even with --extra-feats
     return np.array([hashlib.md5(r.tobytes()).hexdigest() for r in X])
 
 def _as_uint8_batch(x) -> torch.Tensor:
@@ -986,6 +986,12 @@ def main():
     ap.add_argument("--k", type=int, default=6)
     ap.add_argument("--W", type=int, default=30)
     ap.add_argument("--cap", type=int, default=320)
+    ap.add_argument("--split-mode", choices=sk.SPLIT_MODES, default="row",
+                    help="row = stratified row split (old behaviour); group = identical payloads never cross splits")
+    ap.add_argument("--group-key", choices=sk.GROUP_KEYS, default="exact",
+                    help="with --split-mode group: exact = identical payload bytes; canonical = also merge DoS templates")
+    ap.add_argument("--extra-feats", default="",
+                    help="comma list from ttl,len,proto,iat appended after the 1500 payload bytes (default: none)")
     args = ap.parse_args()
 
     out = sk.SMOKE_DIR if args.smoke else "."
@@ -998,11 +1004,13 @@ def main():
         suffix = "_kdedup"
     else:
         suffix = ""
+    suffix += sk.run_suffix(args.split_mode, args.group_key, args.extra_feats)   # '' for row + payload only
     
     rule_tag = f"run{args.min_run}" if args.collect_rule == "run4" else f"win{args.k}of{args.W}"
     ep_rows = []
     # ---- data (same path as skeleton.py, plus optional C1 dedup) ----
-    X, labels = sk.load_sample()
+    X, labels = sk.load_sample(extra_feats=args.extra_feats)
+    print(f"input width {X.shape[1]} (payload {sk.N_BYTES} + extra {X.shape[1] - sk.N_BYTES})")
     if args.smoke:
         X, labels = sk.smoke_subsample(X, labels, seed=args.seed)
     dedup_stats = None
@@ -1018,18 +1026,21 @@ def main():
     class_names = sk.class_names(label_map)
     yk = np.array([label_map[l] for l in lk], dtype=np.int64)
     sp_path = os.path.join(out, f"splits_seed{args.seed}{suffix}.npz")
+    split_kw = dict(split_mode=args.split_mode, X=Xk, group_key=args.group_key)
     try:
-        sp = sk.load_or_make_splits(yk, lk, args.seed, sp_path, reuse=not args.smoke)
+        sp = sk.load_or_make_splits(yk, lk, args.seed, sp_path, reuse=not args.smoke, **split_kw)
     except RuntimeError:
-        sp = sk.load_or_make_splits(yk, lk, args.seed, sp_path, reuse=False)
+        sp = sk.load_or_make_splits(yk, lk, args.seed, sp_path, reuse=False, **split_kw)
     tr, va, te = sp["train"], sp["val"], sp["test"]
+    print(f"known split ({args.split_mode}): train {len(tr)}, val {len(va)}, test {len(te)}")
+    print(sk.split_table(yk, sp, class_names))
     hk = row_hashes(Xk)                       # hash of every known row, post-cleaning
     train_hashes = set(hk[tr])                # payloads the model trained on
     seen = np.array([h in train_hashes for h in hk[te]])   # True = payload seen in train
     # ---- closed-set model ----
     tag = f"{args.model}_seed{args.seed}{suffix}"
     ckpt = args.weights or os.path.join(out, sk.WEIGHTS_DIR, f"{tag}.pt")
-    model = sk.build_model(args.model, len(class_names))
+    model = sk.build_model(args.model, len(class_names), input_dim=Xk.shape[1])
     need_train = not os.path.exists(ckpt)
     if not need_train and args.dedup and os.path.exists(sp_path):
         if os.path.getmtime(sp_path) > os.path.getmtime(ckpt):
@@ -1096,7 +1107,8 @@ def main():
                 rows.append(dict(seed=args.seed, coverage=cov, cls=cls, group=grp, n=int(sel.sum()), flag=rate))
                 print(f"    {grp:20s} n={sel.sum():5d}  flag={rate:.3f}")
 
-    pd.DataFrame(rows).to_csv(f"fix0_flag_split_seed{args.seed}.csv", index=False)
+    flag_tag = sk.run_suffix(args.split_mode, args.group_key, args.extra_feats)   # '' for row + payload only
+    pd.DataFrame(rows).to_csv(f"fix0_flag_split_seed{args.seed}{flag_tag}.csv", index=False)
     # routing at coverage args.coverage: which known class do unknown rows get predicted as?
     conf_u, pred_u, flag_u = detect_unknown(model, Xu, t, temperature=temperature)
     for cls in sorted(set(lu_arr)):
@@ -1170,6 +1182,14 @@ def main():
         if args.scorer == "hybrid":
             print(f"hybrid alpha={sc.alpha:.4f} softmax t={sc.t_soft:.4f}")
         print(f"episode detector: {args.scorer}")
+        _, _, fl_va = detect_unknown(model, Xk[va], None)
+        _, _, fl_te = detect_unknown(model, Xk[te], None)
+        print(f"hybrid known false-unknown: val {fl_va.mean():.4f} (n={len(va)}) | test {fl_te.mean():.4f} (n={len(te)})")
+        inv = {v: k for k, v in label_map.items()}
+        for c in np.unique(yk[te]):
+            m = yk[te] == c
+            if m.sum() >= 20:
+                print(f"    {inv[int(c)]:28s} test n={int(m.sum()):5d}  false-unknown {fl_te[m].mean():.3f}")
 
 
     for name, Xc in unknown_sets.items():
@@ -1292,7 +1312,8 @@ def main():
             args.who,
             f"[W3-W6] pipeline {args.model}{suffix}, dedup={args.dedup}, seed={args.seed}, vd_min={args.vd_min}, "
             f"gate_min_support={args.gate_min_support}, drop_mode={args.drop_mode}, T={temperature:.3f}, "
-            f"rule {rule_tag}, cap {args.cap}, independent={args.independent_episodes}",
+            f"rule {rule_tag}, cap {args.cap}, independent={args.independent_episodes}, "
+            f"split={args.split_mode}/{args.group_key}, feats={args.extra_feats or 'payload'}",
             "; ".join(ep_parts + [neg_str])
         )
 

@@ -1,0 +1,19 @@
+{
+  "mapping": {
+    "BENIGN": 0,
+    "DDoS": 1,
+    "DoS GoldenEye": 2,
+    "DoS Hulk": 3,
+    "DoS Slowhttptest": 4,
+    "DoS slowloris": 5,
+    "FTP-Patator": 6,
+    "Heartbleed": 7,
+    "PortScan": 8,
+    "Web Attack \u2013 Brute Force": 9,
+    "Web Attack \u2013 XSS": 10,
+    "Unknown-1": 11
+  },
+  "true_source": {
+    "Unknown-1": "Infiltration"
+  }
+}
